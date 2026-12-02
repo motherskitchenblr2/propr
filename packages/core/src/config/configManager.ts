@@ -1,9 +1,10 @@
 import {
-    normalizeGitHubAttachmentPlanOverride,
+    isConnectInlinePreviewPolicy, normalizeGitHubAttachmentPlanOverride,
     ROUTING_STATUS_REDIS_KEY,
     type GitHubAttachmentCapacity,
     type GitHubAttachmentPlanOverride,
     type ManagedPreviewStorageStatus,
+    type ConnectInlinePreviewPolicy,
     type VisualPreviewOriginalCapability
 } from '@propr/shared';
 import { getIssueQueue } from '../queue/taskQueue.js';
@@ -11,7 +12,7 @@ import { createManagedPreviewStorageClient } from '../services/previewStorage/ru
 import { loadGitHubAttachmentCapacity } from '../services/visualPreviewCapacityService.js';
 import logger from '../utils/logger.js';
 import { invalidateSettingsCache } from '../services/relevance/keywordExtractor.js';
-import { getConfig, getConfigStrict, saveConfig } from './configStore.js';
+import { getConfig, getConfigStrict, saveConfig, type ConfigReadOptions } from './configStore.js';
 import { loadInstanceAutoResolveMergeConflicts } from './mergeConflictSettings.js';
 import type { Knex } from 'knex';
 export {
@@ -70,6 +71,7 @@ export type VisualPreviewType = 'image' | 'video';
 
 export interface VisualPreviewSettings {
     githubAttachmentPlan?: GitHubAttachmentPlanOverride;
+    connectInlinePreview?: ConnectInlinePreviewPolicy;
     /** Computed at runtime; never trusted from stored settings. */
     githubAttachmentCapacity?: GitHubAttachmentCapacity;
     /** Trusted runtime capability supplied by managed storage; never persisted or accepted from repository settings. */
@@ -80,9 +82,7 @@ export interface VisualPreviewSettings {
 }
 
 export function normalizeStoredVisualPreviewSettings(value: unknown): VisualPreviewSettings {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-        return { enabled: false, types: ['image'] };
-    }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return { enabled: false, types: ['image'] };
 
     const candidate = value as Partial<VisualPreviewSettings>;
     const types = Array.isArray(candidate.types)
@@ -95,6 +95,7 @@ export function normalizeStoredVisualPreviewSettings(value: unknown): VisualPrev
     return {
         enabled: candidate.enabled === true,
         ...(candidate.githubAttachmentPlan !== undefined ? { githubAttachmentPlan: normalizeGitHubAttachmentPlanOverride(candidate.githubAttachmentPlan) } : {}),
+        ...(isConnectInlinePreviewPolicy(candidate.connectInlinePreview) ? { connectInlinePreview: candidate.connectInlinePreview } : {}),
         types: types.length > 0 ? types : ['image'],
         ...(instructions ? { instructions } : {})
     };
@@ -136,7 +137,7 @@ export async function loadAutoFollowupScoreThreshold(): Promise<number> {
         logger.warn({ stored_value: threshold }, 'Invalid auto_followup_score_threshold in DB, using default');
         return DEFAULT_AUTO_FOLLOWUP_SCORE_THRESHOLD;
     }
-    logger.info({ auto_followup_score_threshold: threshold }, 'Successfully loaded auto-followup score threshold');
+    logger.debug({ auto_followup_score_threshold: threshold }, 'Successfully loaded auto-followup score threshold');
     return threshold;
 }
 
@@ -156,8 +157,8 @@ export async function saveAutoFollowupScoreThreshold(threshold: number): Promise
 }
 
 export async function loadFollowupKeywords(): Promise<string[]> {
-    const keywords = await getConfig<string[]>('followup_keywords', []);
-    logger.info({ followup_keywords: keywords }, 'Successfully loaded followup keywords');
+    const keywords = await getConfig<string[]>('followup_keywords', ['!propr']);
+    logger.debug({ followup_keywords: keywords }, 'Successfully loaded followup keywords');
     return keywords;
 }
 
@@ -169,7 +170,7 @@ export async function saveFollowupKeywords(keywords: string[]): Promise<boolean>
 
 export async function loadFollowupIgnoreKeywords(): Promise<string[]> {
     const keywords = await getConfig<string[]>('followup_ignore_keywords', []);
-    logger.info({ followup_ignore_keywords: keywords }, 'Successfully loaded followup ignore keywords');
+    logger.debug({ followup_ignore_keywords: keywords }, 'Successfully loaded followup ignore keywords');
     return keywords;
 }
 
@@ -182,7 +183,7 @@ export async function saveFollowupIgnoreKeywords(keywords: string[]): Promise<bo
 export async function loadMonitoredRepos(): Promise<string[]> {
     const rawRepos = await getConfig<RepoToMonitor[]>('repos_to_monitor', []);
     const repos = rawRepos.filter(r => r.enabled).map(r => r.name);
-    logger.info({ repos_to_monitor: repos, total_configured: rawRepos.length }, 'Successfully loaded enabled monitored repositories');
+    logger.debug({ repos_to_monitor: repos, total_configured: rawRepos.length }, 'Successfully loaded enabled monitored repositories');
     return repos;
 }
 
@@ -195,9 +196,9 @@ export async function loadMonitoredReposStrict(): Promise<RepoToMonitor[]> {
  * Loads all monitored repos including disabled ones.
  * Returns the raw repo objects with enabled flags.
  */
-export async function loadMonitoredReposRaw(): Promise<RepoToMonitor[]> {
-    const rawRepos = await getConfig<RepoToMonitor[]>('repos_to_monitor', []);
-    logger.info({ total_repos: rawRepos.length }, 'Successfully loaded all monitored repositories');
+export async function loadMonitoredReposRaw(options?: ConfigReadOptions): Promise<RepoToMonitor[]> {
+    const rawRepos = await getConfig<RepoToMonitor[]>('repos_to_monitor', [], options);
+    logger.debug({ total_repos: rawRepos.length }, 'Successfully loaded all monitored repositories');
     return rawRepos;
 }
 
@@ -284,15 +285,22 @@ export async function saveMonitoredRepos(repos: RepoToMonitor[], client?: Knex |
     return true;
 }
 
-export async function loadSettings(): Promise<ConfigSettings> {
-    const settings = await getConfig<ConfigSettings>('settings', {});
-    logger.info({ settings: redactSettingsForLog(settings) }, 'Successfully loaded settings');
+export function configuredGithubUserWhitelist(settings: Record<string, unknown>): string[] {
+    const value = settings.github_user_whitelist;
+    return Array.isArray(value)
+        ? value.filter((entry): entry is string => typeof entry === 'string').map(entry => entry.trim()).filter(Boolean)
+        : [];
+}
+
+export async function loadSettings(options?: ConfigReadOptions): Promise<ConfigSettings> {
+    const settings = await getConfig<ConfigSettings>('settings', {}, options);
+    logger.debug({ settings: redactSettingsForLog(settings) }, 'Successfully loaded settings');
     return settings;
 }
 
 export async function saveSettings(settings: ConfigSettings): Promise<boolean> {
     // Merge with existing settings to avoid overwriting unrelated keys
-    const existing = await getConfig<ConfigSettings>('settings', {});
+    const existing = await getConfigStrict<ConfigSettings>('settings', {});
     const merged = { ...existing, ...settings };
 
     await saveConfig('settings', merged);
@@ -306,9 +314,8 @@ export function handleSettingsSaveSideEffects(): void {
 }
 
 export async function loadPrLabel(): Promise<string> {
-    const defaultLabel = process.env.PR_LABEL || 'propr';
-    const label = await getConfig<string>('pr_label', defaultLabel);
-    logger.info({ pr_label: label }, 'Successfully loaded PR label');
+    const label = await getConfig<string>('pr_label', 'propr');
+    logger.debug({ pr_label: label }, 'Successfully loaded PR label');
     return label;
 }
 
@@ -319,9 +326,8 @@ export async function savePrLabel(prLabel: string): Promise<boolean> {
 }
 
 export async function loadAiPrimaryTag(): Promise<string> {
-    const defaultTag = process.env.AI_PRIMARY_TAG || 'AI';
-    const tag = await getConfig<string>('ai_primary_tag', defaultTag);
-    logger.info({ ai_primary_tag: tag }, 'Successfully loaded AI primary tag');
+    const tag = await getConfig<string>('ai_primary_tag', 'AI');
+    logger.debug({ ai_primary_tag: tag }, 'Successfully loaded AI primary tag');
     return tag;
 }
 
@@ -332,12 +338,9 @@ export async function saveAiPrimaryTag(aiPrimaryTag: string): Promise<boolean> {
 }
 
 export async function loadPrimaryProcessingLabels(): Promise<string[]> {
-    const defaultLabels = process.env.PRIMARY_PROCESSING_LABELS
-        ? process.env.PRIMARY_PROCESSING_LABELS.split(',').map(l => l.trim()).filter(l => l)
-        : ['AI'];
-
-    const labels = await getConfig<string[]>('primary_processing_labels', defaultLabels);
-    logger.info({ primary_processing_labels: labels }, 'Successfully loaded primary processing labels');
+    const configuredLabels = await getConfig<string[] | null>('primary_processing_labels', null);
+    const labels = configuredLabels ?? [await loadAiPrimaryTag()];
+    logger.debug({ primary_processing_labels: labels }, 'Successfully loaded primary processing labels');
     return labels;
 }
 
@@ -424,6 +427,7 @@ export {
     normalizeModelReasoningLevel,
     resolveClaudeReasoningLevel,
     resolveCodexReasoningLevel,
+    resolvePiReasoningLevel,
     resolveAgentModelReasoningLevel,
     validateModelReasoningLevel,
     resolveRuntimeModelReasoningLevel,
@@ -433,11 +437,12 @@ export {
     type ModelReasoningLevel,
     type ClaudeRuntimeReasoningLevel,
     type CodexRuntimeReasoningLevel,
+    type PiThinkingLevel,
     type RuntimeReasoningLevel
 } from './configManagerReasoning.js';
 
 export { validatePrReviewModelValue, type PrReviewModelValidationResult } from './prReviewModelValidator.js';
-export { getConfig, getConfigStrict, saveConfig } from './configStore.js';
+export { getConfig, getConfigStrict, getConfigWithClient, saveConfig } from './configStore.js';
 export {
     clearSummarizationCooldown,
     clearSummarizationPrimaryQuotaFailures,
@@ -493,7 +498,7 @@ export {
  */
 export async function loadAutoResolveMergeConflicts(): Promise<boolean> {
     const value = await loadInstanceAutoResolveMergeConflicts();
-    logger.info({ auto_resolve_merge_conflicts: value }, 'Successfully loaded auto-resolve merge conflicts setting');
+    logger.debug({ auto_resolve_merge_conflicts: value }, 'Successfully loaded auto-resolve merge conflicts setting');
     return value;
 }
 

@@ -1,19 +1,23 @@
-import { withPromptOnlyToolPolicy } from '../agentToolPolicy.js';
+import { executeWithExtensions } from '../../extensions/extensionLaunch.js';
+import { assertToolPolicySupported, openCodeToolPolicyArgs, withPromptOnlyToolPolicy } from '../agentToolPolicy.js';
 import { prepareAgentGitAccess, prepareAnalysisGitAccess } from '../agentGitAccess.js';
 import fs from 'fs';
 import path from 'path';
 import { execSync } from 'child_process';
 import logger from '../../utils/logger.js';
 import { Agent, AgentConfig, AgentTaskOptions, AgentExecutionResult, AnalysisResult, AnalyzeOptions } from '../types.js';
-import { executeDockerCommand } from '../../claude/docker/dockerExecutor.js';
+import { getAgentRuntime, runAgent } from '../runtime/registry.js';
+import { renderDockerRunArgs } from '../runtime/dockerRunArgs.js';
+import type { AgentRunSpec } from '../runtime/types.js';
 import { agentDockerImageExists } from '../../claude/docker/dockerImagePresence.js';
 import { verifyWorktreeStructure, verifyWorktreePostExecution, setWorktreeOwnership, UsageLimitError } from '../../claude/claudeHelpers.js';
 import { isAgentCapacityError } from '../agentCapacity.js';
 import { resolveConfigPath } from '../../config/configManager.js';
 import { persistLlmLog, createLlmLogFromAnalysis, createLlmLogFromAgentExecution, buildTaskWorkRef, buildAnalysisWorkRef, formatUsageMetrics, resolveTaskLogAttribution } from '../../utils/llmLogger.js';
 import { buildAnalysisSafetySuffix, executeWithUsageTracking, type UsageTrackingMetrics } from './utils/index.js';
+import { attachComputeUsage } from '../runtime/computeUsage.js';
 import { resolveOpenCodeFailureReason } from './openCodeParsing.js';
-import { buildOpenCodeDockerArgs, buildOpenCodePrompt, evaluateOpenCodeAnalysis, parseOpenCodeJsonl, type OpenCodeDockerArgsParams, type ParsedOpenCodeOutput } from './openCodeUtils.js';
+import { buildOpenCodeRunSpec, buildOpenCodePrompt, evaluateOpenCodeAnalysis, parseOpenCodeJsonl, type OpenCodeDockerArgsParams, type ParsedOpenCodeOutput } from './openCodeUtils.js';
 import type { ExecutionType } from '../../utils/llmMetrics.types.js';
 import { DEFAULT_AGENT_EXECUTION_TIMEOUT_MS } from '../constants.js';
 import { isManagedAgentConfigPath } from '@propr/shared';
@@ -57,10 +61,16 @@ export class OpenCodeAgent implements Agent {
     }
 
      
+    /** The capability map decides whether library items reach this runtime; skipped ones are recorded. */
     async executeTask(options: AgentTaskOptions): Promise<AgentExecutionResult> {
-        const { worktreePath, issueRef, prompt: rawCustomPrompt, model, systemPrompt, isRetry = false, retryReason, branchName, issueDetails, onSessionId, onContainerId, taskId, prNumber, metadata } = options;
+        return executeWithExtensions(this.config, options, prepared => this.executeTaskWithoutExtensions(prepared));
+    }
+
+    private async executeTaskWithoutExtensions(options: AgentTaskOptions): Promise<AgentExecutionResult> {
+        assertToolPolicySupported(options);
+        const { worktreePath, issueRef, prompt: rawCustomPrompt, model, systemPrompt, isRetry = false, retryReason, branchName, issueDetails, onSessionId, onContainerId, taskId, prNumber, metadata, toolPolicy } = options;
         // No native web switch: the restriction is best effort through the prompt.
-        const customPrompt = withPromptOnlyToolPolicy(rawCustomPrompt, options.toolPolicy);
+        const customPrompt = withPromptOnlyToolPolicy(rawCustomPrompt, toolPolicy);
         const startTime = Date.now();
         const effectiveModel = model || this.config.defaultModel;
         const repo = `${issueRef.repoOwner}/${issueRef.repoName}`;
@@ -82,11 +92,13 @@ export class OpenCodeAgent implements Agent {
             await setWorktreeOwnership(worktreePath, issueRef.number);
             const worktreeGitContent = verifyWorktreeStructure(worktreePath, issueRef.number);
             const { githubToken, gitMountArgs } = await prepareAgentGitAccess(options);
-            const dockerArgs = await this.buildDockerArgs({ worktreePath, githubToken, gitMountArgs, modelName: effectiveModel, issueNumber: issueRef.number, taskId });
+            const runSpec = await this.buildRunSpec({ worktreePath, githubToken, gitMountArgs, modelName: effectiveModel, issueNumber: issueRef.number, taskId, toolPolicy });
 
             const { result, usageMetrics } = await executeWithUsageTracking(
                 'opencode',
-                async () => executeDockerCommand('docker', dockerArgs, { agentAlias: this.config.alias, diagnostics: { provider: this.config.type, agent: this.config.id, configPath: this.config.configPath, credentials: this.config.envVars },
+                async () => runAgent(this.config, runSpec, { agentAlias: this.config.alias, extensionAgentLaunch: !!options.extensions, diagnostics: { provider: this.config.type, agent: this.config.id, configPath: this.config.configPath, credentials: this.config.envVars },
+                    // MCP tokens and stdio secrets reach the runtime through its process environment, by name only.
+                    ...(toolPolicy && { extraEnvVars: openCodeToolPolicyArgs(toolPolicy).env }),
                     timeout: this.timeoutMs,
                     cwd: worktreePath,
                     onSessionId,
@@ -103,31 +115,13 @@ export class OpenCodeAgent implements Agent {
             const executionTime = Date.now() - startTime;
             const parsedOutput = this.parseOpenCodeJsonl(result.stdout);
             const modelUsed = parsedOutput.modelUsed || effectiveModel || 'unknown';
-            const terminationReason = resolveAgentTerminationReason({ timedOut: result.timedOut, costCapExceeded: result.costCapExceeded, watchdogTrip: result.watchdogTrip, error: parsedOutput.error || result.stderr });
-            const success = result.exitCode === 0 && !parsedOutput.error && !terminationReason;
-            const errorText = success ? undefined : (resolveOpenCodeFailureReason(parsedOutput, result.stderr) || result.stderr || `OpenCode exited with code ${result.exitCode ?? 'unknown'}`);
-            const response: AgentExecutionResult = {
-                success,
-                executionTimeMs: executionTime,
-                logs: result.stdout + (result.stderr ? `\n\nSTDERR:\n${result.stderr}` : ''),
-                exitCode: result.exitCode,
-                rawOutput: result.stdout,
-                modelUsed,
-                sessionId: parsedOutput.sessionId,
-                conversationLog: parsedOutput.conversationLog,
-                modifiedFiles: [],
-                commitMessage: null,
-                summary: parsedOutput.summary,
-                prompt,
-                error: errorText,
-                terminationReason,
-                tokenUsage: parsedOutput.tokenUsage,
-                usageMetrics: usageMetrics ?? undefined
-            };
+            const completed = attachComputeUsage<AgentExecutionResult>(
+                this.buildExecutionResponse({ result, parsedOutput, executionTime, modelUsed, prompt, usageMetrics }), result);
+            // Verification runs before the log is written, so a verification failure
+            // is recorded once, on the response that carries the run's tokens and cost.
+            const response = this.reportExecutionOutcome({ response: completed, issueNumber: issueRef.number, exitCode: result.exitCode, stderr: result.stderr, error: parsedOutput.error, modelUsed, worktreePath, worktreeGitContent });
 
             await this.persistExecutionLogSafely({ response, executionTime, modelUsed, prompt, issueRef, taskId, prNumber, isRetry, retryReason, usageMetrics, metadata });
-
-            this.reportExecutionOutcome({ success: response.success, issueNumber: issueRef.number, exitCode: result.exitCode, stderr: result.stderr, error: parsedOutput.error, modelUsed, worktreePath, worktreeGitContent });
 
             return response;
         } catch (error) {
@@ -143,14 +137,22 @@ export class OpenCodeAgent implements Agent {
         }
     }
 
-    private reportExecutionOutcome(params: { success: boolean; issueNumber: number; exitCode: number | null | undefined; stderr: string; error: string | undefined; modelUsed: string; worktreePath: string; worktreeGitContent: ReturnType<typeof verifyWorktreeStructure> }): void {
-        const { success, issueNumber, exitCode, stderr, error, modelUsed, worktreePath, worktreeGitContent } = params;
-        if (!success) {
+    /** Logs the outcome and returns the response, failed when post-execution verification throws. */
+    private reportExecutionOutcome(params: { response: AgentExecutionResult; issueNumber: number; exitCode: number | null | undefined; stderr: string; error: string | undefined; modelUsed: string; worktreePath: string; worktreeGitContent: ReturnType<typeof verifyWorktreeStructure> }): AgentExecutionResult {
+        const { response, issueNumber, exitCode, stderr, error, modelUsed, worktreePath, worktreeGitContent } = params;
+        if (!response.success) {
             logger.error({ issueNumber, exitCode, stderr, agentAlias: this.config.alias, error }, 'OpenCode agent execution failed');
-        } else {
-            logger.info({ issueNumber, model: modelUsed, agentAlias: this.config.alias }, 'OpenCode agent execution succeeded');
-            verifyWorktreePostExecution(worktreePath, issueNumber, worktreeGitContent);
+            return response;
         }
+        try {
+            verifyWorktreePostExecution(worktreePath, issueNumber, worktreeGitContent);
+        } catch (verificationError) {
+            const message = (verificationError as Error).message;
+            logger.error({ issueNumber, model: modelUsed, agentAlias: this.config.alias, error: message }, 'OpenCode post-execution verification failed');
+            return { ...response, success: false, error: message };
+        }
+        logger.info({ issueNumber, model: modelUsed, agentAlias: this.config.alias }, 'OpenCode agent execution succeeded');
+        return response;
     }
 
     async analyze(prompt: string, options?: AnalyzeOptions): Promise<AnalysisResult> {
@@ -159,19 +161,22 @@ export class OpenCodeAgent implements Agent {
         const effectiveModel = model || this.config.defaultModel || 'unknown';
         const suffix = buildAnalysisSafetySuffix(responseFormat, allowReadOnlyCommands === true, readOnlyWorkspacePath);
         const analysisPrompt = context ? `${prompt}\n\nContext:\n${context}${suffix}` : `${prompt}${suffix}`;
-        const analysisWorkspace = resolveOpenCodeAnalysisWorkspace(
-            readOnlyWorkspacePath,
-            () => this.ensureAnalysisWorkspace(),
-            workspacePath => this.cleanupAnalysisWorkspace(workspacePath)
-        );
-        const analysisConfigPath = this.createAnalysisConfigSnapshot();
-        const analysisDataPath = this.resolveAnalysisDataPath();
-
+        let analysisWorkspace: OpenCodeAnalysisWorkspace | undefined;
+        let analysisConfigPath: string | undefined;
         try {
-            const dockerArgs = await this.buildDockerArgs({ worktreePath: analysisWorkspace.path, ...await prepareAnalysisGitAccess(options, analysisWorkspace.path), modelName: effectiveModel === 'unknown' ? undefined : effectiveModel, issueNumber: 0, taskId, executionType, readOnlyWorkspace: true, repositoryInspection: !!readOnlyWorkspacePath && allowReadOnlyCommands === true, configPath: analysisConfigPath, dataPath: analysisDataPath });
+            const remoteScratch = !readOnlyWorkspacePath && !getAgentRuntime(this.config).capabilities.supportsBindMounts;
+            analysisWorkspace = resolveOpenCodeAnalysisWorkspace(
+                remoteScratch ? DEFAULT_OPENCODE_ANALYSIS_ROOT : readOnlyWorkspacePath,
+                () => this.ensureAnalysisWorkspace(),
+                workspacePath => this.cleanupAnalysisWorkspace(workspacePath)
+            );
+            analysisConfigPath = this.createAnalysisConfigSnapshot();
+            const analysisDataPath = this.resolveAnalysisDataPath();
+            const runSpec = await this.buildRunSpec({ worktreePath: analysisWorkspace.path, ...await prepareAnalysisGitAccess(options, analysisWorkspace.path, this.config), modelName: effectiveModel === 'unknown' ? undefined : effectiveModel, issueNumber: 0, taskId, executionType, readOnlyWorkspace: true, repositoryInspection: !!readOnlyWorkspacePath && allowReadOnlyCommands === true, configPath: analysisConfigPath, dataPath: analysisDataPath });
+            runSpec.workspace.kind = readOnlyWorkspacePath ? 'repository' : 'scratch';
             const { result, usageMetrics } = await executeWithUsageTracking(
                 'opencode',
-                async () => executeDockerCommand('docker', dockerArgs, { agentAlias: this.config.alias, diagnostics: { provider: this.config.type, agent: this.config.id, configPath: this.config.configPath, credentials: this.config.envVars }, timeout: resolveAnalysisTimeout(timeoutMs), stdinData: analysisPrompt, taskId, model: effectiveModel === 'unknown' ? undefined : effectiveModel }),
+                async () => runAgent(this.config, runSpec, { agentAlias: this.config.alias, diagnostics: { provider: this.config.type, agent: this.config.id, configPath: this.config.configPath, credentials: this.config.envVars }, timeout: resolveAnalysisTimeout(timeoutMs), stdinData: analysisPrompt, taskId, model: effectiveModel === 'unknown' ? undefined : effectiveModel }),
                 { alias: this.config.alias, skipUsageTracking: options?.skipUsageTracking }
             );
             const executionTimeMs = Date.now() - startTime;
@@ -183,7 +188,7 @@ export class OpenCodeAgent implements Agent {
                 executionTimeMs,
             });
             if (!suppressLlmLog) {
-                await this.persistAnalysisLogSafely({ executionType, modelUsed: analysis.modelUsed, executionTimeMs, success: analysis.success, error: analysis.success ? undefined : analysis.errorMsg, sessionId: parsedOutput.sessionId, taskId, correlationId, repository, metadata, taskNumber, prNumber, tokenUsage: parsedOutput.tokenUsage, usageMetrics });
+                await this.persistAnalysisLogSafely({ executionType, modelUsed: analysis.modelUsed, executionTimeMs, success: analysis.success, error: analysis.success ? undefined : analysis.errorMsg, sessionId: parsedOutput.sessionId, taskId, correlationId, repository, metadata, taskNumber, prNumber, tokenUsage: parsedOutput.tokenUsage, costUsd: parsedOutput.cost, usageMetrics });
             }
             return analysis.result;
         } catch (error) {
@@ -195,8 +200,8 @@ export class OpenCodeAgent implements Agent {
             }
             return { response: '', modelUsed: effectiveModel, executionTimeMs, success: false, error: err.message };
         } finally {
-            analysisWorkspace.cleanup();
-            this.cleanupAnalysisConfigSnapshot(analysisConfigPath);
+            analysisWorkspace?.cleanup();
+            if (analysisConfigPath) this.cleanupAnalysisConfigSnapshot(analysisConfigPath);
         }
     }
 
@@ -234,6 +239,7 @@ export class OpenCodeAgent implements Agent {
             executionTimeMs: executionTime,
             success: response.success,
             tokenUsage: response.tokenUsage,
+            costUsd: response.providerCostUsd,
             error: response.success ? undefined : (response.error || 'Execution failed'),
             sessionId: response.sessionId,
             draftId: taskId,
@@ -241,6 +247,39 @@ export class OpenCodeAgent implements Agent {
             agentAlias: this.config.alias,
             ...formatUsageMetrics(usageMetrics),
         }));
+    }
+
+    private buildExecutionResponse(params: {
+        result: Awaited<ReturnType<typeof runAgent>>;
+        parsedOutput: ReturnType<typeof parseOpenCodeJsonl>;
+        executionTime: number;
+        modelUsed: string;
+        prompt: string;
+        usageMetrics: UsageTrackingMetrics | null;
+    }): AgentExecutionResult {
+        const { result, parsedOutput, executionTime, modelUsed, prompt, usageMetrics } = params;
+        const terminationReason = resolveAgentTerminationReason({ timedOut: result.timedOut, costCapExceeded: result.costCapExceeded, watchdogTrip: result.watchdogTrip, error: parsedOutput.error || result.stderr });
+        const success = result.exitCode === 0 && !parsedOutput.error && !terminationReason;
+        const errorText = success ? undefined : (resolveOpenCodeFailureReason(parsedOutput, result.stderr) || result.stderr || `OpenCode exited with code ${result.exitCode ?? 'unknown'}`);
+        return {
+            success,
+            executionTimeMs: executionTime,
+            logs: result.stdout + (result.stderr ? `\n\nSTDERR:\n${result.stderr}` : ''),
+            exitCode: result.exitCode,
+            rawOutput: result.stdout,
+            modelUsed,
+            sessionId: parsedOutput.sessionId,
+            conversationLog: parsedOutput.conversationLog,
+            modifiedFiles: [],
+            commitMessage: null,
+            summary: parsedOutput.summary,
+            prompt,
+            error: errorText,
+            terminationReason,
+            tokenUsage: parsedOutput.tokenUsage,
+            ...(parsedOutput.cost !== undefined && { cost: parsedOutput.cost, providerCostUsd: parsedOutput.cost }),
+            usageMetrics: usageMetrics ?? undefined
+        };
     }
 
     private async persistExecutionLogSafely(opts: Parameters<OpenCodeAgent['persistExecutionLog']>[0]): Promise<void> {
@@ -265,6 +304,7 @@ export class OpenCodeAgent implements Agent {
         taskNumber?: number;
         prNumber?: number;
         tokenUsage?: AgentExecutionResult['tokenUsage'];
+        costUsd?: number;
         usageMetrics?: UsageTrackingMetrics | null;
     }): Promise<void> {
         try {
@@ -274,6 +314,7 @@ export class OpenCodeAgent implements Agent {
                 executionTimeMs: opts.executionTimeMs,
                 success: opts.success,
                 tokenUsage: opts.tokenUsage,
+                costUsd: opts.costUsd,
                 error: opts.success ? undefined : opts.error,
                 sessionId: opts.sessionId,
                 draftId: opts.taskId,
@@ -374,17 +415,15 @@ export class OpenCodeAgent implements Agent {
     }
 
     private async buildDockerArgs(params: Omit<OpenCodeDockerArgsParams, 'config' | 'ensureConfigPath'>): Promise<string[]> {
-        const dockerImage = this.resolveRuntimeDockerImage();
-        return buildOpenCodeDockerArgs({
-            ...params,
-            config: { ...this.config, dockerImage },
-            ensureConfigPath: (configPath) => this.ensureHostConfigPath(configPath)
-        });
+        return renderDockerRunArgs(await this.buildRunSpec(params));
     }
 
-    private resolveRuntimeDockerImage(): string {
-        if (process.env.AGENT_DOCKER_IMAGE) return process.env.AGENT_DOCKER_IMAGE;
-        return this.config.dockerImage;
+    private async buildRunSpec(params: Omit<OpenCodeDockerArgsParams, 'config' | 'ensureConfigPath'>): Promise<AgentRunSpec> {
+        return buildOpenCodeRunSpec({
+            ...params,
+            config: this.config,
+            ensureConfigPath: (configPath) => this.ensureHostConfigPath(configPath)
+        });
     }
 
     private ensureHostConfigPath(configPath: string): void {

@@ -1,6 +1,6 @@
 import { db } from '@propr/core';
 import * as configManager from '@propr/core';
-import { extractSettingSaves, ConfigRouteError, upsertConfigValue, buildMergedSettings, stripSpecializedSettings, loadPersistedSettingsRecord, type ConfigLockContext, type SettingSaveName } from './configHelpers.js';
+import { extractSettingSaves, ConfigRouteError, buildMergedSettings, stripSpecializedSettings, loadPersistedSettingsRecord, type ConfigLockContext, type SettingSaveName } from './configHelpers.js';
 import { AGENT_NETWORK_SETTING_NAMES, AGENT_WATCHDOG_SETTING_NAMES } from './configSettings.js';
 import type { Knex } from 'knex';
 import {
@@ -36,13 +36,13 @@ export async function followupRequiresAssignmentResponse(configStore: typeof con
 }
 
 /**
- * Watchdog thresholds: the stored override (null when the environment default
- * applies), the environment default and the value in force for the next run.
+ * Watchdog thresholds: the stored override (null when the built-in default
+ * applies), the built-in default and the value in force for the next run.
  */
 export async function agentWatchdogSettingsResponse(configStore: typeof configManager): Promise<Record<string, unknown>> {
   const stored = Object.fromEntries(await Promise.all(AGENT_WATCHDOG_SETTING_NAMES.map(async name => [name, await configStore.getConfig<unknown>(name, null)] as const)));
   const effective = configManager.resolveAgentWatchdogSettings(stored);
-  const defaults = Object.fromEntries(configManager.AGENT_WATCHDOG_SETTING_DEFINITIONS.map(definition => [definition.key, configManager.resolveAgentWatchdogEnvDefault(definition)]));
+  const defaults = Object.fromEntries(configManager.AGENT_WATCHDOG_SETTING_DEFINITIONS.map(definition => [definition.key, definition.defaultValue]));
   return {
     ...Object.fromEntries(AGENT_WATCHDOG_SETTING_NAMES.map(name => [name, stored[name] ?? null])),
     agent_watchdog_defaults: defaults,
@@ -55,8 +55,8 @@ export async function agentWatchdogSettingsResponse(configStore: typeof configMa
 }
 
 /**
- * Agent network policy: the stored override (null when the environment default
- * applies), the environment default and the policy in force for the next run.
+ * Agent network policy: the stored override (null when the built-in default
+ * applies), the built-in default and the policy in force for the next run.
  */
 export async function agentNetworkSettingsResponse(configStore: typeof configManager): Promise<Record<string, unknown>> {
   const stored = Object.fromEntries(await Promise.all(AGENT_NETWORK_SETTING_NAMES.map(async name => [name, await configStore.getConfig<unknown>(name, null)] as const)));
@@ -142,7 +142,7 @@ async function persistSettingsAtomically({
 
     if (mergedSettings !== null) {
       try {
-        await upsertConfigValue(transaction, 'settings', mergedSettings);
+        await configManager.saveConfig('settings', mergedSettings, transaction);
       } catch (saveError) {
         console.error('Settings save failed for general settings:', saveError);
         throw new ConfigRouteError(500, {
@@ -153,7 +153,7 @@ async function persistSettingsAtomically({
 
     for (const name of specializedNames) {
       try {
-        await upsertConfigValue(transaction, name, normalizedSpecializedSettings[name]);
+        await configManager.saveConfig(name, normalizedSpecializedSettings[name], transaction);
       } catch (saveError) {
         console.error(`Settings save failed for "${name}":`, saveError);
         throw new ConfigRouteError(500, {

@@ -1,11 +1,12 @@
 import { formatDateTime, formatRelativeTime } from '../../../utils/dateFormat';
 import { useEffect, useId, useState } from 'react';
-import { type ExtensionLibraryPackageServer, type ExtensionPackageResolution, type ExtensionSecretAcknowledgement, type ExtensionSecretStatus } from '@propr/shared';
+import { extensionPackageNameFor, type ExtensionLibraryPackageServer, type ExtensionPackageResolution, type ExtensionSecretAcknowledgement, type ExtensionSecretStatus } from '@propr/shared';
 import { resolveExtensionPackage } from '../../../api/extensionProfilesApi';
+import SecretInput from '../SecretInput';
 import { buttonClass, fieldErrorClass, hintClass, inputClass, labelClass } from './extensionUi';
 import { usePendingEntry } from './pendingEntries';
 import type { ServerField } from './extensionValidation';
-import { acknowledgementCovers, isExactVersion } from './packageServerUi';
+import { acknowledgementCovers, isExactVersion, packageRegistryLabel } from './packageServerUi';
 
 type Patch = (patch: Partial<ExtensionLibraryPackageServer>) => void;
 
@@ -31,10 +32,10 @@ function PackageCheck({ server }: { server: ExtensionLibraryPackageServer }) {
   const shown = checked?.identity === identity ? checked : undefined;
   return (
     <div className="space-y-2 text-sm">
-      <button type="button" className={buttonClass} disabled={!server.package || !isExactVersion(server.version) || shown?.busy} onClick={check}>
+      <button type="button" className={buttonClass} disabled={!extensionPackageNameFor(server.ecosystem).safeParse(server.package).success || !isExactVersion(server.version, server.ecosystem) || shown?.busy} onClick={check}>
         {shown?.busy ? 'Checking…' : 'Check package'}
       </button>
-      <p className={hintClass}>Looks the version up in the npm registry. Nothing is downloaded or run.</p>
+      <p className={hintClass}>Looks up the version and executable on {packageRegistryLabel(server.ecosystem)}. Check reads metadata only.</p>
       {shown?.result && (
         <dl role="status" data-testid="extension-package-check" className="grid gap-x-3 gap-y-1 break-all rounded-md bg-teal-50 p-2 text-xs text-teal-900 sm:grid-cols-[auto_1fr]">
           <dt className="font-semibold">Version</dt><dd>{shown.result.package}@{shown.result.version}</dd>
@@ -52,6 +53,7 @@ function SecretVariables({ server, status, dropped, values, onValues, onChange }
   server: ExtensionLibraryPackageServer; status?: ExtensionSecretStatus; dropped: boolean; values: Record<string, string>; onValues: (values: Record<string, string>) => void; onChange: Patch;
 }) {
   const [adding, setAdding] = useState('');
+  const id = useId();
   usePendingEntry(adding);
   const saved = new Set(status && 'configuredEnv' in status ? status.configuredEnv ?? [] : []);
   const configured = dropped ? new Set<string>() : saved;
@@ -65,15 +67,17 @@ function SecretVariables({ server, status, dropped, values, onValues, onChange }
       <legend className="font-medium">Secret variables</legend>
       {server.secretEnv.map(name => (
         <div key={name} className="flex flex-wrap items-end gap-2">
-          <label className={`${labelClass} min-w-0 flex-1`}>
-            {name} <span className="text-[12px] text-slate-500">({configured.has(name) ? 'saved' : 'not set'})</span>
-            <input type="password" autoComplete="new-password" className={inputClass} value={values[name] ?? ''}
+          <div className="min-w-0 flex-1">
+            <label className={labelClass} htmlFor={`${id}-${name}`}>
+              {name} <span className="text-[12px] text-slate-500">({configured.has(name) ? 'saved' : 'not set'})</span>
+            </label>
+            <SecretInput id={`${id}-${name}`} label={name} className={inputClass} value={values[name] ?? ''}
               placeholder={configured.has(name) ? 'Leave blank to keep the saved value' : 'Enter the value'}
-              onChange={event => onValues({ ...values, [name]: event.target.value })} />
+              onChange={value => onValues({ ...values, [name]: value })} />
             {dropped && saved.has(name) && !values[name] && (
               <span className="mt-1 block text-[12px] text-amber-800">Changing the server name or package clears the stored value. Enter it again.</span>
             )}
-          </label>
+          </div>
           <button type="button" className={buttonClass} aria-label={`Remove secret variable ${name}`} onClick={() => {
             const rest = { ...values }; delete rest[name]; onValues(rest);
             onChange({ secretEnv: server.secretEnv.filter(item => item !== name) });
@@ -120,20 +124,19 @@ export function PackageServerFields({ server, status, secretsDropped = false, ac
   const versionHintId = useId();
   const [argsText, setArgsText] = useState(() => server.args.join('\n'));
   const [env, setEnv] = useState(() => envText(server.env));
-  const versionProblem = problems.version ?? (server.version !== '' && !isExactVersion(server.version)
+  const versionProblem = problems.version ?? (server.version !== '' && !isExactVersion(server.version, server.ecosystem)
     ? 'Enter an exact version such as 1.2.3. Ranges and tags (latest, ^1.2) are not accepted.' : undefined);
   return (
     <div className="space-y-4">
       <div className="grid gap-3 sm:grid-cols-2">
-        {/* npm is the only registry, so it is shown as text until a second one exists. */}
         <div className={labelClass}>
           <span>Package registry</span>
-          <p data-testid="extension-package-registry" className="mt-1 py-1.5 font-medium">npm</p>
-          <span className={hintClass}>Public npm registry only.</span>
+          <p data-testid="extension-package-registry" className="mt-1 py-1.5 font-medium">{packageRegistryLabel(server.ecosystem)}</p>
+          <span className={hintClass}>Public {packageRegistryLabel(server.ecosystem)} registry only.</span>
         </div>
         <div>
           <label htmlFor={packageId} className={labelClass}>Package</label>
-          <input id={packageId} className={inputClass} value={server.package} placeholder="@scope/mcp-server" autoCapitalize="none" spellCheck={false}
+          <input id={packageId} className={inputClass} value={server.package} placeholder={server.ecosystem === 'pypi' ? 'mcp-server-fetch' : '@scope/mcp-server'} autoCapitalize="none" spellCheck={false}
             aria-invalid={Boolean(problems.package)} aria-describedby={problems.package ? packageErrorId : undefined}
             onChange={event => onChange({ package: event.target.value.trim() })} onBlur={() => onBlur?.('package')} />
           {problems.package && <span id={packageErrorId} role="alert" className={fieldErrorClass}>{problems.package}</span>}
@@ -146,7 +149,7 @@ export function PackageServerFields({ server, status, secretsDropped = false, ac
           {versionProblem && <span id={versionHintId} className={fieldErrorClass}>{versionProblem}</span>}
         </div>
         <label className={labelClass}>
-          Executable (optional)
+          {server.ecosystem === 'pypi' ? 'Console script (optional)' : 'Executable (optional)'}
           <input className={inputClass} value={server.bin ?? ''} placeholder="Only when the package has several" spellCheck={false}
             onChange={event => onChange({ bin: event.target.value.trim() || undefined })} />
         </label>

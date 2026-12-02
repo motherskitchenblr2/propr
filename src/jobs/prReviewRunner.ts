@@ -1,13 +1,15 @@
 import type { Logger } from 'pino';
 import { buildAnalysisSafetySuffix, getAuthenticatedOctokit } from '@propr/core';
 import type { AgentRegistry, AnalysisResult, AnalyzeOptions, SyntheticRoutingSession } from '@propr/core';
-import type { AcceptanceCriterion, ReasoningLevel } from '@propr/shared';
+import { rewriteWorkspaceLinks, type AcceptanceCriterion, type ReasoningLevel } from '@propr/shared';
 import type { Redis } from 'ioredis';
 import { calculateReviewCost, resolveReviewerBudget, type ReviewBudgetSettings } from './reviewContextHelpers.js';
 import { buildReviewPromptWithinBudget } from './reviewPromptBuilder.js';
 import type { PreparedPRDiff } from './prDiffFormatting.js';
 import { ReviewTokenEstimator, type ReviewTokenStatsCache } from './reviewTokenEstimator.js';
-import { buildReviewErrorComment, type ReviewRecordStartNumbers } from './reviewCommentFormatter.js';
+import {
+    analyzeReviewResponse, buildReviewErrorComment, formatReviewRejection, type ReviewRecordStartNumbers,
+} from './reviewCommentFormatter.js';
 import { buildReviewCommentWithReservedRecordRanges } from './reviewFindingNumberAllocator.js';
 
 const REVIEW_TIMEOUT_MS = 30 * 60 * 1000;
@@ -46,6 +48,7 @@ export interface RunReviewsContext {
     taskId: string;
     taskUrl: string;
     reviewedHead?: string;
+    reviewedRepository?: { repoOwner: string; repoName: string };
     combinedCommentBody: string;
     commentHistory: string;
     originalTaskSpec: string;
@@ -159,6 +162,12 @@ export async function runSingleReview(
             executionTimeMs: analysisResult.executionTimeMs, responseLength: analysisResult.response.length,
         }, 'Review analysis completed');
 
+        if (analysisResult.success) {
+            logReviewOutputValidation(correlatedLogger, analysisResult.response, {
+                taskId, pullRequestNumber, model: analysisResult.modelUsed || model, changedFilePaths: ctx.changedFilePaths,
+            });
+        }
+
         const costUsd = await calculateReviewCost(analysisResult, analysisResult.modelUsed || model, correlatedLogger);
         const { reviewCommentBody, findingCount, suggestionCount } = await buildReviewCommentWithReservedRecordRanges(
             assignment, analysisResult, taskUrl, {
@@ -181,13 +190,16 @@ export async function runSingleReview(
             },
         );
 
+        const body = rewriteWorkspaceLinks(reviewCommentBody, {
+            ...(ctx.reviewedRepository ?? { repoOwner, repoName }), headSha: ctx.reviewedHead,
+        });
         const reviewComment = await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
-            owner: repoOwner, repo: repoName, issue_number: pullRequestNumber, body: reviewCommentBody,
+            owner: repoOwner, repo: repoName, issue_number: pullRequestNumber, body,
         });
 
         const isPartial = promptResult.prDiffTruncated === true || promptResult.missingPatchFiles.length > 0
             || promptResult.ioGuardOmittedFiles.length > 0 || promptResult.budgetOmittedFiles.length > 0;
-        return { assignment, analysisResult, commentId: reviewComment.data.id, commentUrl: reviewComment.data.html_url, prompt: reviewPrompt, findingCount, suggestionCount, isPartial, commentBody: reviewCommentBody };
+        return { assignment, analysisResult, commentId: reviewComment.data.id, commentUrl: reviewComment.data.html_url, prompt: reviewPrompt, findingCount, suggestionCount, isPartial, commentBody: body };
     } catch (reviewError) {
         const errorMsg = (reviewError as Error).message;
         correlatedLogger.error({ pullRequestNumber, model, error: errorMsg }, 'Review analysis failed');
@@ -203,6 +215,31 @@ export async function runSingleReview(
         }
 
         return { assignment, analysisResult: { response: '', modelUsed: model, executionTimeMs: 0, success: false, error: errorMsg }, commentId: errorComment?.data.id, commentUrl: errorComment?.data.html_url, error: errorMsg, prompt: reviewPrompt };
+    }
+}
+
+/**
+ * Log why a reviewer response will not be published, or which suggestions are
+ * shown verbatim, so an invalid-review comment can be traced to its cause.
+ */
+function logReviewOutputValidation(
+    log: Logger,
+    response: string,
+    context: { taskId: string; pullRequestNumber: number; model: string; changedFilePaths?: readonly string[] },
+): void {
+    const { taskId, pullRequestNumber, model } = context;
+    if (!response.trim()) {
+        log.warn({ taskId, pullRequestNumber, model, reviewRejection: { section: 'review', rule: 'response is empty' } },
+            'Review output rejected');
+        return;
+    }
+    const { rejection, degradedSuggestions } = analyzeReviewResponse(response, { changedFilePaths: context.changedFilePaths });
+    if (rejection) {
+        log.warn({ taskId, pullRequestNumber, model, reviewRejection: rejection },
+            `Review output rejected: ${formatReviewRejection(rejection)}`);
+    } else if (degradedSuggestions.length > 0) {
+        log.warn({ taskId, pullRequestNumber, model, degradedSuggestions },
+            'Review suggestions broke the record grammar and are shown verbatim');
     }
 }
 

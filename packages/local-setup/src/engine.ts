@@ -30,10 +30,12 @@
  *   - Core images pull by default; the agent image pulls when an agent is selected.
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, normalize, resolve } from "node:path";
 import {
+  ANTIGRAVITY_EXISTING_LOGIN_HINT,
+  ANTIGRAVITY_TOKEN_FILE,
   resolveGithubEventIntakeMode,
   validateIntakeModePrerequisites,
   DEFAULT_LOCAL_API_OAUTH_CALLBACK_URL,
@@ -149,6 +151,7 @@ function agentCatalog(): AgentDescriptor[] {
       ],
     },
     { type: "vibe", imageKey: "agent", credentials: [{ envKey: "HOST_VIBE_DIR", defaultDir: join(home, ".vibe") }] },
+    { type: "pi", imageKey: "agent", credentials: [{ envKey: "HOST_PI_DIR", defaultDir: join(home, ".pi", "agent") }] },
   ];
 }
 
@@ -480,6 +483,7 @@ export interface SetupActions extends AgentSetupActions {
    * partial update — only the whitelist key is sent, so unrelated settings are
    * left intact.
    */
+  readWhitelistSetting?(rootDir: string): Promise<string[]>;
   saveWhitelistSetting(rootDir: string, users: string[]): Promise<void>;
   /** True when a GitHub user token is stored (relay enrollment and protected local API calls need it). */
   hasGithubToken(): boolean;
@@ -568,6 +572,20 @@ export interface SetupRunResult {
   completed: boolean;
   cancelled: boolean;
   errors: SetupStructuredError[];
+}
+
+/**
+ * Whether the Antigravity file token is confirmed absent. A token path this
+ * process cannot inspect (permission denied) is not reported as missing: the
+ * root-started container may still read it.
+ */
+function antigravityFileTokenAbsent(configDir: string): boolean {
+  try {
+    return !statSync(join(configDir, ANTIGRAVITY_TOKEN_FILE)).isFile();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR";
+  }
 }
 
 async function runSetupAttempt(options: RunSetupOptions): Promise<SetupRunResult> {
@@ -841,6 +859,7 @@ async function runSetupAttempt(options: RunSetupOptions): Promise<SetupRunResult
       const hasExplicitBrowserAuthMode =
         explicitBrowserAuthMode === "connect" ||
         explicitBrowserAuthMode === "github" ||
+        explicitBrowserAuthMode === "device" ||
         explicitBrowserAuthMode === "disabled";
       const customBrowserOAuthApplies =
         !managedTunnelEnabled &&
@@ -1082,6 +1101,7 @@ async function runSetupAttempt(options: RunSetupOptions): Promise<SetupRunResult
     } else {
       const vars: Record<string, string> = {};
       const existingEnv = actions.readEnvVars(rootDir);
+      let antigravityFileTokenMissing = false;
       for (const type of selectedAgents) {
         const desc = catalog.find((a) => a.type === type);
         if (!desc) continue;
@@ -1095,12 +1115,15 @@ async function runSetupAttempt(options: RunSetupOptions): Promise<SetupRunResult
           assertSafeAgentCredentialDir(effectiveDir, cred.envKey);
           actions.prepareAgentCredentialDir(effectiveDir);
           vars[cred.envKey] = effectiveDir;
+          // An existing ~/.gemini from a keyring login has no file token the container can read.
+          if (cred.envKey === "HOST_ANTIGRAVITY_DIR" && existsSync(effectiveDir) && antigravityFileTokenAbsent(effectiveDir)) antigravityFileTokenMissing = true;
         }
       }
       const applied = actions.applyEnvSelection(rootDir, vars, { overwrite: false });
       const detailParts: string[] = [];
       detailParts.push(applied.written.length > 0 ? `recorded ${applied.written.length} credential dir(s)` : "no new credentials to record");
       if (applied.skipped.length > 0) detailParts.push(`${applied.skipped.length} already set`);
+      if (antigravityFileTokenMissing) detailParts.push(`antigravity: ${ANTIGRAVITY_EXISTING_LOGIN_HINT}`);
       settle("configure-agents", { status: "done", detail: detailParts.join("; ") });
     }
   } catch (error) {
@@ -1440,7 +1463,11 @@ async function runSetupAttempt(options: RunSetupOptions): Promise<SetupRunResult
   begin("whitelist");
   try {
     const envNow = actions.readEnvVars(rootDir);
-    const currentWhitelist = (envNow.GITHUB_USER_WHITELIST ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+    const backendRunning = backendReady && await actions.isStackRunning(rootDir, options.signal);
+    const storedWhitelist = backendRunning
+      ? await actions.readWhitelistSetting?.(rootDir).catch(() => undefined)
+      : undefined;
+    const currentWhitelist = storedWhitelist ?? (envNow.GITHUB_USER_WHITELIST ?? "").split(",").map((s) => s.trim()).filter(Boolean);
     const demoMode = resolvedAuth.mode === "demo";
     let whitelist: string[] | null = null;
     if (prompts.configureWhitelist) whitelist = await prompts.configureWhitelist({ current: currentWhitelist, demoMode });
@@ -1450,9 +1477,7 @@ async function runSetupAttempt(options: RunSetupOptions): Promise<SetupRunResult
       // duplicate entry would otherwise inflate the saved count and settings.
       const cleaned = [...new Set(whitelist.map((s) => s.trim()).filter(Boolean))];
       // Prefer the settings API when the backend is up so the change applies
-      // immediately (and never overwrites unrelated settings); always mirror into
-      // .env so it survives a restart. Falls back to .env if the API is down.
-      const backendRunning = backendReady && await actions.isStackRunning(rootDir, options.signal);
+      // immediately. The environment is only a bootstrap input for fresh data.
       const saved = await saveWhitelist({
         users: cleaned,
         backendRunning,
@@ -1476,7 +1501,7 @@ async function runSetupAttempt(options: RunSetupOptions): Promise<SetupRunResult
         settle("whitelist", {
           status: "warning",
           detail: `${summary}; settings update failed: ${saved.error}`,
-          nextAction: "The whitelist is in .env; it will apply when the backend restarts.",
+          nextAction: "The bootstrap value is in .env. For an existing allowlist, retry the update once the backend is available.",
         });
       } else {
         settle("whitelist", { status: "done", detail: summary });

@@ -3,18 +3,25 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   AGENT_DEFAULTS,
+  buildAgentLoginCommand,
+  getAgentLoginDescriptor,
   getManagedAgentConfigPath,
   getManagedAgentConfigRelativePath,
   isAgentLoginSupported,
+  getPiLoginProviders,
   isManagedAgentConfigPath,
+  resolveAgentLoginOptions,
   type AgentLoginDescriptor,
+  type AgentLoginOptions,
 } from '@propr/shared';
 import {
   AgentConfigPathUnavailableError,
   assertCodexConfigPathAvailable,
   resolveDefaultConfigPath,
+  sizeOpenCodeLoginPty,
   type AgentConfig,
 } from '@propr/core';
+import type { DockerCommandResult } from './agentLoginDockerProcess.js';
 
 const CONTAINER_WORKSPACE = '/home/node/workspace';
 
@@ -22,6 +29,47 @@ export class AgentLoginInputError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'AgentLoginInputError';
+  }
+}
+
+/**
+ * Provider-scoped logins (Pi) default to the provider of the agent's default
+ * model, and to the method that provider supports (an API key for key-only
+ * providers); other agents take no options.
+ */
+function resolveLoginOptions(
+  agent: AgentConfig,
+  descriptor: AgentLoginDescriptor,
+  options: AgentLoginOptions,
+): AgentLoginOptions {
+  if (!descriptor.providerLogin) return options;
+  const provider = options.provider?.trim()
+    || getPiLoginProviders(agent.supportedModels ?? [], agent.defaultModel)[0];
+  if (!provider) {
+    throw new AgentLoginInputError(`Choose a provider to log in to; ${agent.type} has no provider models configured`);
+  }
+  // The shared resolution picks the method the provider supports, so the
+  // session reports the same method the command uses.
+  return resolveAgentLoginOptions(descriptor, { provider, ...(options.apiKey && { apiKey: true }) });
+}
+
+/** The agent's login descriptor with the command built for the resolved login options. */
+export function resolveAgentLoginDescriptor(
+  agent: AgentConfig,
+  options: AgentLoginOptions,
+): { descriptor: AgentLoginDescriptor; loginOptions: AgentLoginOptions } {
+  const baseDescriptor = getAgentLoginDescriptor(agent.type);
+  if (!baseDescriptor) {
+    throw new AgentLoginInputError(`${agent.type} does not support interactive login`);
+  }
+  const loginOptions = resolveLoginOptions(agent, baseDescriptor, options);
+  try {
+    return {
+      descriptor: { ...baseDescriptor, command: buildAgentLoginCommand(baseDescriptor, loginOptions) },
+      loginOptions,
+    };
+  } catch (error) {
+    throw new AgentLoginInputError((error as Error).message);
   }
 }
 
@@ -170,6 +218,41 @@ export function buildAgentLoginCreateArgs(
     ...environment,
     '-w', CONTAINER_WORKSPACE,
     image,
-    ...descriptor.command,
+    ...(agent.type === 'opencode' ? sizeOpenCodeLoginPty(descriptor.command) : descriptor.command),
   ];
+}
+
+type RunDocker = (args: string[]) => Promise<DockerCommandResult>;
+
+/** Make the agent image available to the local Docker daemon, pulling it when it is missing. */
+export async function ensureAgentLoginImage(runDocker: RunDocker, image: string, output: (chunk: string) => void): Promise<void> {
+  try {
+    await runDocker(['image', 'inspect', image]);
+  } catch {
+    output(`Agent image ${image} is not available locally; pulling it now…\n`);
+    try {
+      await runDocker(['pull', image]);
+    } catch (pullError) {
+      throw new AgentLoginInputError(
+        `Agent image "${image}" is unavailable and could not be pulled: ${(pullError as Error).message}`,
+      );
+    }
+  }
+}
+
+/** Remove the login containers labelled with this stack's scope; returns how many were removed. */
+export async function removeOrphanedAgentLoginContainers(runDocker: RunDocker, scope: string): Promise<number> {
+  const { stdout } = await runDocker([
+    'ps',
+    '-aq',
+    '--filter', 'label=propr.agent-login=true',
+    '--filter', `label=propr.agent-login.scope=${scope}`,
+  ]);
+  const containerIds = stdout
+    .split(/\s+/)
+    .map(value => value.trim())
+    .filter(value => /^[a-fA-F0-9]{12,64}$/.test(value));
+  if (containerIds.length === 0) return 0;
+  await runDocker(['rm', '-f', ...containerIds]);
+  return containerIds.length;
 }

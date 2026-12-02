@@ -9,6 +9,7 @@ export {
   ANTIGRAVITY_MODELS,
   OPENCODE_MODELS,
   VIBE_MODELS,
+  PI_MODELS,
   ALL_MODELS,
   AGENT_MODELS,
   AGENT_DISPLAY,
@@ -125,6 +126,7 @@ export {
 
 export {
   INSTANCE_PERMISSIONS,
+  parseBootstrapAdminUsernames,
   type AuthenticatedInstanceUser,
   type InstanceAuthorizationSource,
   type InstanceMember,
@@ -184,6 +186,7 @@ export { validateRelayUrl } from './validateRelayUrl.js';
 export {
   DEFAULT_PROPR_ROUTING_URL,
   DEFAULT_PROPR_GH_RELAY_URL,
+  DEFAULT_PROPR_GH_DEVICE_CLIENT_ID,
   DEFAULT_LOCAL_API_PORT,
   DEFAULT_LOCAL_API_BINDING,
   DEFAULT_LOCAL_API_BASE_URL,
@@ -259,7 +262,7 @@ export {
 
 // Export shared Redis status keys (one source of truth for cross-process status
 // keys so the daemon publisher, API status route, and CLI cannot drift)
-export { ROUTING_STATUS_REDIS_KEY } from './statusKeys.js';
+export { ROUTING_STATUS_REDIS_KEY, spritePoolKey, spritePoolStatus, type SpritePoolStatus } from './statusKeys.js';
 
 // Export the timestamp contract used at every account-status trust boundary.
 export { isAccountStatusTimestamp } from './accountStatusTimestamp.js';
@@ -346,22 +349,70 @@ export {
 } from './taskIdentifiers.js';
 
 export {
+  PI_PROVIDERS,
+  getPiProviderApiKeyEnv,
+  getPiProviderInfo,
+  isPiKeyOnlyProvider,
+  type PiProviderInfo,
+} from './piProviders.js';
+
+export {
+  clearDiscoveredModelInfo,
+  formatPiTokenCount,
+  getDiscoveredModelInfo,
+  parsePiListModelsOutput,
+  parsePiTokenCount,
+  piDiscoveredModelId,
+  registerDiscoveredModelInfo,
+  type PiDiscoveredModel,
+} from './piModelDiscovery.js';
+
+export {
+  describePiAuthStoreRefusal,
+  interpretPiAuthCheckResult,
+  parsePiAuthCheckResult,
+  parsePiAuthStoreRefusal,
+  piAuthStoreRefusalReason,
+  type PiAuthCheckResult,
+  type PiAuthCheckStatus,
+  type PiAuthStoreRefusal,
+} from './piAuthStore.js';
+
+export {
   AGENT_LOGIN_DESCRIPTORS,
   LOGINABLE_AGENT_TYPES,
   MANAGED_AGENT_CREDENTIALS_PREFIX,
+  buildAgentLoginCommand,
   getAgentLoginDescriptor,
+  getPiLoginProviders,
+  isValidAgentLoginProvider,
+  normalizePiModelId,
+  resolveAgentLoginOptions,
   getManagedAgentConfigPath,
   getManagedAgentConfigRelativePath,
   isAgentLoginSupported,
   isManagedAgentConfigPath,
   type AgentLoginDescriptor,
+  type AgentLoginOptions,
   type LoginableAgentType,
 } from './agentLogin.js';
+
+export {
+  PASTED_AGENT_CREDENTIALS,
+  getPastedAgentCredentialDefinition,
+  pastedAgentCredentialDefinitions,
+  supportsPastedAgentCredentials,
+  type AgentCredentialStatusResponse,
+  type PastedAgentCredentialDefinition,
+  type PastedAgentCredentialKind,
+  type PastedAgentCredentialStatus,
+} from './agentCredentials.js';
 
 export {
   REASONING_LEVELS,
   CODEX_REASONING_LEVELS,
   CLAUDE_REASONING_LEVELS,
+  PI_REASONING_LEVELS,
   getReasoningLevelsForAgentType,
   isReasoningLevelSupportedByAgentType,
   isReasoningLevel,
@@ -552,6 +603,7 @@ export * from './taskReplacement.js';
 export * from './notificationLinks.js';
 
 export * from './githubAppManifest.js';
+export * from './githubActor.js';
 export * from './analyticsTimeframe.js';
 
 // Browser-safe checkpoint parsing shared by goal workers and readable timelines.
@@ -559,6 +611,7 @@ export * from './goalCheckpoints.js';
 export * from './goalCreation.js';
 
 export { ANTIGRAVITY_COMPATIBILITY_ROUTES, ANTIGRAVITY_COMPATIBILITY_ALIASES, getAntigravityCompatibilityRoute, getModelInfoWithAntigravityCompatibility, antigravitySupportedModel, agentSupportsSavedModel, currentAntigravityModel } from './antigravityCompatibility.js';
+export { ANTIGRAVITY_FILE_TOKEN_ENV, ANTIGRAVITY_FILE_TOKEN_SIGN_IN_COMMAND, ANTIGRAVITY_TOKEN_FILE, ANTIGRAVITY_KEYRING_MARKER_FILE, ANTIGRAVITY_KEYRING_LOGIN_GUIDANCE, ANTIGRAVITY_EXISTING_LOGIN_HINT, ANTIGRAVITY_MANAGED_LOGIN_HINT, antigravityMissingLoginReason, isAntigravityMissingLoginOutput, antigravityLoginFailureReason, type AntigravityMissingLoginOptions } from './antigravityKeyringLogin.js';
 export { OPENCODE_RETIRED_MODEL_ROUTES, OPENCODE_RETIRED_MODEL_ALIASES, currentOpenCodeModel, retiredOpenCodeModelLabel } from './openCodeCompatibility.js';
 export { claudeModelRetirement, currentClaudeModel, isClaudeModelRetired } from './claudeCompatibility.js';
 export * from './goalBlockers.js';
@@ -576,6 +629,8 @@ export * from './proprRuntimePaths.js';
 
 // Agents: definition/run contract and the UTC cron evaluator shared by the
 // API, MCP, CLI, UI, worker and scheduler.
+export * from './agentRuntimeCapabilities.js';
+export * from './agentExecutionCapabilities.js';
 export * from './automationDefinitions.js';
 export * from './automationTemplates.js';
 export * from './automationRunProductivity.js';
@@ -613,6 +668,7 @@ export {
   type TokenOutlierSettings,
 } from './tokenOutlierSettings.js';
 export * from './acceptanceCriteria.js';
+export * from './agentSummary.js';
 export * from './prTitleStatusSlot.js';
 
 // The durable repository change-event journal: domains, event types and payloads.
@@ -620,3 +676,10 @@ export * from './repositoryEvents.js';
 export * from './ultrafixCycle.js';
 // Reading and waiting on the repository change-event journal: cursor codec, limits and errors.
 export * from './repositoryEventWait.js';
+// Opt-in control-plane idle shutdown: settings, Redis keys and wake hint shapes.
+export * from './idleShutdown.js';
+export * from './flyLaunch.js';
+// GitHub OAuth device flow (public client ID only): code request and token poll steps.
+export * from './githubDeviceFlow.js';
+export { DEFAULT_SPRITE_TASK_POOL_SIZE, DEFAULT_SPRITE_TOKEN_CAP, spriteCapacityConfig, spriteTaskPoolSizeKey } from './spriteCapacity.js';
+export { resolveWorkerConcurrency } from './workerConcurrency.js';

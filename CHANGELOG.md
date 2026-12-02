@@ -7,85 +7,221 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-01
+
+### Added
+
+- **Run ProPR on Fly.io (beta).** Launch from a GitHub fork in the Fly dashboard.
+  The root `fly.toml` pulls the released `propr/app` image. The first-visit
+  wizard uses a code from the Machine logs, connects GitHub, registers the
+  repositories you select, checks the selected agent runtime, and signs in
+  the first administrator. The shared ProPR App through ProPR Connect is the
+  default. One GitHub device sign-in handles enrollment and dashboard login,
+  with a GitHub token fallback where device flow is unavailable. This route
+  receives events over the Connect relay. The advanced path creates your own
+  GitHub App and uses its OAuth sign-in. The dashboard launch provisions one
+  Machine with 512 MB RAM, 512 MB swap, and a persistent 1 GB data volume.
+  (#3852, #3915, #3924, #3930)
+- **`propr deploy fly`.** Deploy the control plane and Redis in one Machine
+  with a persistent data volume, via flyctl or the Machines API. The CLI
+  defaults to Sprites and a 1 GB control plane. Choose Fly Machines with
+  `--agent-runtime fly-machines` or Docker-in-Docker with `--legacy-docker`.
+  Legacy Docker uses a persistent root filesystem (20 GB by default,
+  adjustable with `--rootfs-size`) for images, with a 5 GB volume preflight on
+  Fly's Free Plan. The command can reuse relay credentials on redeploy and
+  maps new secrets into the app container. GitHub event intake defaults to
+  the Connect relay with relay credentials, or direct webhooks or polling
+  with your own App. The CLI generates session and system task secrets and
+  enables ProPR MCP by default for GitHub sign-in deploys unless explicitly
+  configured. The Fly guide includes deployment and cost examples.
+  (#3775, #3787, #3815, #3888)
+- **Pluggable agent runtimes.** Docker remains the default for existing
+  installs. An agent's runtime overrides the instance default
+  (`PROPR_AGENT_RUNTIME`). Sprites restore a clean checkpoint for each run.
+  Fly Machines start a new Machine per run in a dedicated agent app.
+  Claude Code, Codex, Antigravity, OpenCode, Mistral Vibe and Pi run on all
+  three runtimes. Remote runs cover repository tasks, PR follow-ups, reviews,
+  Ultrafix and the repository-free Playground. On Docker-less instances you
+  can paste credentials or log in interactively on the selected runtime.
+  Settings shows runtime compatibility, including features that are
+  unavailable. (#3773, #3791, #3796, #3801, #3853, #3865, #3894, #3901, #3902)
+  - Sprites use `SPRITES_TOKEN` (or `PROPR_SPRITES_TOKEN`). The task pool
+    defaults to two (`PROPR_SPRITES_MAX`), with a separate login slot within
+    the token's capacity (`PROPR_SPRITES_TOKEN_MAX`, normally three total).
+    Health checks take no slot. Tasks wait for capacity for up to 10 minutes
+    by default (`PROPR_SPRITES_QUEUE_TIMEOUT`). Set the pool size or remove this
+    instance's Sprites in **Settings → Maintenance → Agent runtime**. Removing
+    the Fly app alone leaves its Sprites in the Sprites organization. (#3927)
+  - Fly Machines use `PROPR_FLY_APP`, an app-scoped `PROPR_FLY_API_TOKEN` and
+    `PROPR_FLY_IMAGE`. The wizard offers the released agent image and defaults
+    the cap to the Free Plan's remaining Machine slots. On a manually
+    configured worker, `PROPR_FLY_MACHINES_MAX` is optional and unset by
+    default. Agent Machines default to `shared-cpu-2x`, 2048 MB RAM and a 300 s
+    boot timeout. Runs wait and retry when Fly reports the organization's
+    Machine limit. The **Build Fly agent image** workflow is available for
+    operators who want a custom image. (#3823)
+  - Remote workspaces clone with scoped credentials and return changes via a
+    temporary result ref or a bundle. Docker keeps mounted host worktrees by
+    default and can opt into this with `PROPR_WORKSPACE_TRANSPORT=clone`.
+    Restricted networking works on Docker and Sprites. Fly Machines refuse
+    restricted runs. Remote runtimes do not offer Docker host bind mounts.
+    Run metrics distinguish provisioning and execution from capacity wait
+    and record compute cost where available. (#3776, #3778, #3783, #3793)
+- **Runtime packages and extensions on Fly.** Sprites install instance
+  packages in their checkpoint. Fly Machines can reuse a derived package
+  image from Fly's registry, with a start-time install fallback. Both
+  runtimes support skill bundles and package and URL MCP servers, including
+  stateful and OAuth URL servers. Operator catalog stdio servers require
+  Docker. Sprites use a reachable ProPR MCP URL by default and can use a
+  per-run SSH forward (`PROPR_SPRITES_MCP_TRANSPORT=forward`) to reach the control plane. The
+  default `auto` uses the forward when no reachable URL is configured. Fly Machines can use Fly's private
+  network for MCP. (#3816, #3817, #3818, #3825, #3826)
+- **Visual previews on Sprites and Connect Plus.** Sprites provision
+  Chromium dependencies and fonts for browser captures. Connect Plus can
+  show inline visual previews in GitHub without a GitHub upload token.
+  **Connect Plus inline images** defaults to **Public repositories only**.
+  Private and internal repositories get authenticated originals by
+  default. Enabling **Allow public image links** makes future inline images
+  accessible to anyone with their URL. (#3909, #3941, #3949)
+- **Idle shutdown and wake.** The single-process control plane can stop when
+  work and sessions are idle. It is off by default for existing installs.
+  Enable it in **Settings → Maintenance → Idle shutdown** or with
+  `PROPR_IDLE_SHUTDOWN=on`; the default window is 15 minutes
+  (`PROPR_IDLE_SHUTDOWN_AFTER`). Dashboard and CLI Fly deployments default to
+  idle shutdown after 15 minutes. Uncheck the wizard option or pass
+  `--no-idle-shutdown` to keep Fly running. Only the CLI's multi-container Fly
+  layout needs an app-scoped stop token (`PROPR_FLY_MACHINE_STOP_TOKEN`).
+  Requests wake the Fly Machine. Connect accepts a wake hint before shutdown
+  and replays cached deliveries on reconnect. Direct webhook deployments
+  recover failed GitHub deliveries after a cold start. Without Connect,
+  scheduled work keeps the instance awake unless an external scheduler is
+  configured with `PROPR_IDLE_SCHEDULED_WAKE=external`. The Settings page,
+  `propr check` and status API show shutdown blockers and the last wake.
+  (#3772, #3812, #3922, #3946)
+- **Single-process hosting.** The `minimal` profile and `propr all-in-one`
+  run the API, worker and daemon together and serve the UI from the API.
+  (#3771)
+- **Pi coding agent.** Configure an existing `~/.pi/agent` directory,
+  managed login, or provider API keys. Pi supports task and analysis runs,
+  live and stored output, and resumable goals. **Discover models** lists
+  provider models from the agent's own credentials and marks catalog
+  models that still need login. Setup starts with login, then offers the
+  discovered models. `PI_TIMEOUT_MS` defaults to 24 hours.
+  `PI_CONFIG_PATH` and the launcher's `HOST_PI_DIR` are optional paths for
+  reusing host credentials. (#3839, #3849, #3856, #3857, #3858, #3859, #3869, #3934)
+- **Connect a coding agent.** Copy MCP setup instructions for Claude Code,
+  Codex, Claude.ai, Cursor and other clients. Settings reports whether
+  external MCP is reachable. Relay-enrolled instances on any host can use
+  GitHub device sign-in with `PROPR_WEB_AUTH_MODE=device`. (#3868, #3937, #3947)
+- **Local MCP servers from PyPI packages.** Add a pinned PyPI package as a
+  local MCP server in the Extension Library. ProPR resolves exact versions,
+  installs hash-checked wheels with `uv` through the restricted egress proxy
+  (`pypi.org` and its file host only) and launches the package's console
+  script. PyPI servers need the Docker runtime; Sprites and Fly Machines skip
+  them. (#3958)
+- **Import an existing plan in Planner Studio.** Start a plan from pasted
+  text or uploaded files, from the UI or with the `propr` CLI. Changing the
+  draft's repository keeps its attachments. (#3957, #3968)
+- **Save draft goals.** Save a goal and start it later. (#3810)
+
 ### Changed
 
-- **Bundled Claude Code 2.1.330 and Antigravity CLI 1.5.15** (#3752)
-  - npm reported Claude Code 2.1.330 as `latest` and 2.1.323 as `stable`.
-    All four Claude tool-policy runtime tests passed with the installed
-    2.1.330 binary. [npm version tags](https://www.npmjs.com/package/@anthropic-ai/claude-code?activeTab=versions)
-  - Antigravity 1.5.15 is Linux x64 release `5514532022517760`. The
-    downloaded archive passed the SHA-512 check against Google's install
-    manifest, and the extracted binary reported `1.5.15`. [Google's Linux x64 manifest](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json)
-  - The Antigravity CLI now retains all saved local conversations by default
-    and no longer prunes them to the 500 most recent at startup.
-  - Newly configured Orchestrator planner and executor roles default to high
-    effort when available and otherwise use the model family's highest offered
-    effort. Existing effort selections are preserved. [Antigravity CLI changelog](https://github.com/google-antigravity/antigravity-cli/blob/main/CHANGELOG.md#1515)
-  - The Antigravity image verifier passed against synthetic stream fixtures
-    for 1.5.15. The authenticated image run requires a Docker host with
-    Antigravity sign-in state.
-
-- **Commit subjects are short imperative lines, not the run summary**
-  (#3736): commits from issue runs and PR follow-ups now get a subject of
-  72 characters or fewer that says what changed, such as
-  `fix: keep the create dialog open`. A separate small-model call
-  (`summarization.agent_alias`, the same path PR task titles use) writes it.
-  The agent's run summary moves to the commit body. A reply that is written
-  in the first person or reports test results is rejected. When the call
-  fails, is rejected or no small model is configured, the subject is the PR
-  or issue title, never the summary.
-  - The conventional-commit type follows the change instead of always
-    `feat`. A change that touches only docs, only tests, only CI files or
-    only dependency files is `docs`, `test`, `ci` or `build`. Otherwise the
-    title's wording decides (`fix`, `feat`, `refactor`, …), and an unclear
-    change is `chore`.
-  - The `(ai)` scope is dropped. Agent commits carry a
-    `ProPR-Agent: <agent alias>/<model>` trailer instead.
-  - A sub-PR squashed into an epic branch takes its subject from the sub-PR
-    title, followed by ` (#N)`. The first commit's message becomes the squash
-    body.
-  - Merge-conflict commit subjects are capped at 72 characters. The
-    follow-up recovery commit is `chore: recover interrupted follow-up …`.
-    Existing history is not rewritten. Old `feat(ai):` subjects and new
-    subjects both parse (`parseCommitSubject`, `isProprAgentCommit` in
-    `@propr/shared`).
-
-- **Bundled Claude Code 2.1.329, Codex CLI 0.171.0 and Antigravity CLI
-  1.5.13**: the `propr/agent` image moves from Claude Code 2.1.328, Codex
-  0.170.0 and Antigravity CLI 1.5.12. OpenCode stays on 1.19.6 and Mistral
-  Vibe on 2.25.8. No model, label target or review context budget changes.
-  - Antigravity 1.5.13 is release `5999302598852608`, SHA-512 checked against
-    Google's linux_amd64 install manifest. A `--output-format stream-json`
-    run that succeeded after the CLI retried a model request reported result
-    status `ERROR` in 1.5.12, so ProPR could count a recovered goal step as
-    failed; 1.5.13 reports `SUCCESS`. Tasks also take fewer turns (independent
-    searches, reads and edits run together), and agents no longer start a
-    swarm unless `/swarm` is typed. Its model IDs are the same as in 1.5.12;
-    Gemini 4 Neon is now also offered with Application Default Credentials
-    and enterprise model gateways.
-  - Codex 0.171.0 rebuilds `codex exec` on the shared app-server client. Its
-    bundled model catalog is unchanged, and the `exec` flags ProPR passes,
-    including `--trust`, are still accepted.
-  - Claude Code 2.1.329 no longer resets `~/.claude.json` when a stalled save
-    leaves it unreadable, disconnects the MCP servers of removed plugins, and
-    makes headless rewind and fork wait for a pending model change. Its
-    bundled model catalog is unchanged.
-- **Gemini 4 Hydrogen with `agy login`**: the docs no longer call Hydrogen
-  unconfirmed for `agy login` accounts. A Google AI Pro account lists it in
-  `/model` beside Gemini 4 Neon and Argon.
+- **Server and service images use Node 24.** Source checkouts use Node 24 via
+  `.nvmrc`. Published npm packages keep their Node 22 compatibility ranges
+  and agent images keep their existing Node version. (#3866)
+- **Bundled agent versions.** Claude Code 2.1.330, Codex 0.171.0, Antigravity
+  CLI 1.5.15, OpenCode 2.4.2, Mistral Vibe 3.1.5 and Pi 1.6.1. OpenCode and
+  Vibe use their new major-series runners. OpenCode keeps using a series 1
+  host's `auth.json` or a series 2 host's credential database, as applicable.
+  Vibe uses prompt files and keeps session logs in its runtime home.
+  Antigravity keeps saved conversations by default. Newly configured
+  Orchestrator planner and executor roles default to high effort if offered,
+  otherwise the highest offered level. Existing effort settings are
+  preserved. Gemini 4 Hydrogen is available on Google AI Pro through
+  `agy` sign-in. (#3744, #3753, #3850, #3861)
+- **Extensions and ProPR MCP for more agents.** Antigravity, OpenCode 2.x,
+  Vibe 3 and Pi can receive Extension Library items and the `propr` MCP
+  capability alongside Claude Code and Codex. The task view explains
+  unavailable extensions. Extension runs use the selected run configuration:
+  OpenCode excludes MCP and skill sources from its host and project
+  configuration, and Vibe disables Mistral cloud connectors and removes
+  host MCP entries. OpenCode 1.x does not support these integrations.
+  (#3846, #3850, #3851, #3861)
+- **Per-run credentials.** Task and analysis runs receive disposable copies
+  of the provider's credential and config files. Supported refreshes are
+  written back only while the saved credentials still match the run's
+  starting copy. A login made during a run takes precedence. OpenCode and
+  Antigravity can save refreshed credentials on shutdown and support host
+  stores owned by a different user. (#3777, #3855, #3877, #3884)
+- **Settings replace duplicated environment configuration.**
+  `GITHUB_REPOS_TO_MONITOR` is ignored, including on first boot. Add
+  repositories in **Repositories** or with `propr repo add`. Manage labels
+  and follow-up keywords in **Workflow & PR rules**, validation workflow
+  selection in **Repositories → Automation**, and analysis and planner
+  models in **AI models & reasoning**. Startup warns about retired
+  variables. (#3885)
+- **Agent commits use short imperative subjects.** Issue and follow-up
+  commits have a subject of up to 72 characters and put the run summary in
+  the body. The configured summarization model supplies the subject, with
+  the issue or PR title as fallback. The conventional type follows the
+  change. Agent attribution is in the `ProPR-Agent` trailer. (#3749)
+- **Disk-pressure deferral.** Issue jobs wait for disk space before consuming
+  an attempt, for up to one hour by default
+  (`WORKTREE_DISK_PRESSURE_MAX_WAIT_MS`; set `0` to disable waiting). If space
+  does not return, ProPR posts the reason and takes the associated plan
+  issue out of processing. (#3862)
+- **Fewer GitHub API calls.** Merge-conflict sweeps read each page of open
+  pull requests in one GraphQL request, repeated pushes are coalesced, and
+  configuration reads are cached briefly. ProPR tracks the installation's
+  remaining rate budget across processes and defers background work while
+  it is low, instead of exhausting it. (#3952)
+- **No intake before setup.** An instance without a usable agent runtime,
+  agent credentials or default model leaves labeled issues and PR
+  follow-ups alone, shows why on the dashboard and status page, and picks
+  skipped issues up once setup is complete. (#3956)
 
 ### Fixed
 
-- **Release Rollout runtime images**: a Release Rollout run that publishes the
-  app, UI or managed agent image itself now passes the image references on to
-  the desktop builds and the preview CLI bundle. Before, GitHub Actions dropped
-  the published references because they start with the Docker Hub namespace,
-  which is also the value of the `DOCKERHUB_USERNAME` secret, so every later
-  job was skipped (v0.9.3 needed a second run). Preview Runtime Images now
-  outputs only the digests (`runtime_app_digest`, `runtime_ui_digest`,
-  `runtime_agent_digest`). The rollout's secret-free `runtime` job rebuilds each
-  `propr/<image>:<SHA>@sha256:<digest>` reference, verifies it against the
-  registry, and fails if any of the three is empty.
+- PR follow-up retries can reclaim their own locks, and follow-up admission
+  checks for live runs on the selected runtime. Fly task links in PRs open
+  the task page, remote traces no longer show phantom retries or negative
+  durations, and workspace file citations in summaries link to files at
+  the PR head on GitHub. Live worktree scans include unstaged new files.
+  (#3885, #3910, #3911, #3928, #3943)
+- Review suggestions formatted as bold-label bullets are included in valid
+  reviews. Antigravity and Pi show tool activity and preserve final answers
+  in task output and PR follow-ups. (#3840, #3876, #3882)
+- The worker repairs missing Git objects in cached repositories and retries
+  interrupted fetches. Single-commit repositories can be prepared without
+  looking up a nonexistent parent. (#3757, #3885)
+- **AI Agents** shows when a requested CLI version is being prepared, which
+  version runs now and whether preparation failed. Docker agents use an
+  init process to reap exited child processes. (#3751, #3755)
+- A temporary GitHub token renewal outage leaves the browser session
+  recoverable with retry and sign-out controls. Device sign-in returns MCP
+  clients to their consent screen. Claude Code auth failure alerts require
+  an affected, enabled agent. (#3880, #3933, #3938)
+- Antigravity managed login opens the interactive account menu and explains
+  how to use Google OAuth. Installations with keyring-only host sign-in can
+  use managed login or sign in with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy`.
+  OpenCode's Sprite login renders the terminal menu correctly.
+  (#3897, #3900)
+- Sprites recover pool capacity after worker restarts or Redis inventory loss.
+  Logins and task admission wait for the recovery check before creating a
+  replacement. (#3800, #3886, #3905)
+- All-in-one shutdown exits within `PROPR_SHUTDOWN_TIMEOUT_MS` (50 seconds by
+  default), even if a component is still starting. An unfinished idle
+  drain restarts the control plane so it can keep serving requests. (#3775)
+- OpenCode provider-reported costs are recorded instead of zero, a partial
+  step total no longer replaces the whole-run estimate, and execution
+  details for long conversations are persisted reliably. (#3780, #3782, #3961)
+- The REST comment poller applies follow-up ignore keywords, so ProPR's own
+  status comments are not queued as follow-ups. ProPR's comments link bot
+  accounts to their GitHub App instead of an unrelated user. (#3963, #3967)
+- The Antigravity health check probes current Gemini 4 models and no longer
+  reports an invalid model or a startup notice as a sign-in problem. (#3971)
+- Wake-overflow notices reach environment administrators
+  (`PROPR_ADMIN_USERS`). (#3953)
 
 ## [0.9.3] - 2026-11-20
 
@@ -2359,7 +2495,8 @@ ProPR 0.8.15 is the first public release.
 - Metrics: stop infinite task-analysis recursion in the analysis processor.
 - Fix default GitHub bot username and use the ProPR app bot for system commits.
 
-[Unreleased]: https://github.com/integry/propr/compare/v0.9.3...HEAD
+[Unreleased]: https://github.com/integry/propr/compare/v0.9.4...HEAD
+[0.9.4]: https://github.com/integry/propr/compare/v0.9.3...v0.9.4
 [0.9.3]: https://github.com/integry/propr/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/integry/propr/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/integry/propr/compare/v0.9.0...v0.9.1

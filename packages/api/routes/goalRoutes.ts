@@ -25,6 +25,7 @@ import {
   loadRepositoryVisualPreviewSettings,
   logger,
   parsePublishedVisualPreviews,
+  removePiGoalSessions,
   type GoalCapability,
   type GoalJobData,
   type GoalLaunchStrategy,
@@ -1067,6 +1068,21 @@ export function createGoalRoutes(deps: GoalRoutesDeps) {
         return void res.status(409).json({
           error: 'Goal is still stopping',
           message: 'The stop request was sent. Try deleting the goal again after the active execution has stopped.',
+        });
+      }
+    }
+    // A Pi goal keeps its conversation in its own session store; nothing can
+    // resume it once the goal is gone. The store goes first so a failed removal
+    // (e.g. EACCES/EPERM on a store another user owns) keeps the goal, and
+    // deleting it again retries the removal. A draft never ran, so has none.
+    if (row.desired_state !== 'draft') {
+      try {
+        await removePiGoalSessions(row.goal_id);
+      } catch (error) {
+        logger.warn({ goalId: row.goal_id, error: (error as Error).message }, 'Could not remove Pi sessions of goal being deleted');
+        return void res.status(409).json({
+          error: 'Goal sessions could not be removed',
+          message: `${(error as Error).message} The goal was kept; delete it again to retry.`,
         });
       }
     }

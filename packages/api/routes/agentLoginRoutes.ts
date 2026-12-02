@@ -8,13 +8,15 @@ import {
   AgentLoginSessionNotFoundError,
   agentLoginSessionManager,
 } from '../services/agentLoginSessionManager.js';
+import { createAgentCredentialRoutes } from './agentCredentialRoutes.js';
 
 interface AgentLoginRoutesDeps {
   sessionManager?: AgentLoginSessionManager;
   resolveAgent?: (agentId: string) => Promise<AgentConfig | undefined>;
+  credentials?: Omit<Parameters<typeof createAgentCredentialRoutes>[0], 'resolveAgent'>;
 }
 
-async function defaultResolveAgent(agentId: string): Promise<AgentConfig | undefined> {
+export async function defaultResolveAgent(agentId: string): Promise<AgentConfig | undefined> {
   const registry = getAgentRegistry();
   try {
     await registry.ensureInitialized();
@@ -69,9 +71,22 @@ export function createAgentLoginRoutes(deps: AgentLoginRoutesDeps = {}) {
         res.status(404).json({ error: 'Agent not found' });
         return;
       }
+      const provider = req.body?.provider;
+      const apiKey = req.body?.apiKey;
+      if (provider !== undefined && typeof provider !== 'string') {
+        res.status(400).json({ error: 'provider must be a string' });
+        return;
+      }
+      if (apiKey !== undefined && typeof apiKey !== 'boolean') {
+        res.status(400).json({ error: 'apiKey must be a boolean' });
+        return;
+      }
       // Disabled agents may be authenticated intentionally before they are
       // enabled, so login resolution does not filter on agent.enabled.
-      const session = await sessions.start(agent, owner);
+      const session = await sessions.start(agent, owner, {
+        ...(provider && { provider }),
+        ...(apiKey && { apiKey: true }),
+      });
       res.status(202).json(session);
     } catch (error) {
       sendRouteError(res, error);
@@ -128,5 +143,5 @@ export function createAgentLoginRoutes(deps: AgentLoginRoutesDeps = {}) {
     }
   };
 
-  return { startLogin, getLogin, sendInput, cancelLogin };
+  return { startLogin, getLogin, sendInput, cancelLogin, ...createAgentCredentialRoutes({ ...deps.credentials, resolveAgent }) };
 }

@@ -1,28 +1,31 @@
+import { executeWithExtensions } from '../../extensions/extensionLaunch.js';
 import { retireProviderRuntime } from '../../diagnostics/managedLogRuntime.js';
-import { withPromptOnlyToolPolicy } from '../agentToolPolicy.js';
+import { assertToolPolicySupported, vibeToolPolicyArgs, withPromptOnlyToolPolicy } from '../agentToolPolicy.js';
 import fs from 'fs';
-import { buildAgentGitCredentialArgs, buildAgentGitMountArgs, prepareAgentGitAccess, prepareAnalysisGitAccess } from '../agentGitAccess.js';
+import { prepareAgentGitAccess, prepareAnalysisGitAccess } from '../agentGitAccess.js';
 import logger from '../../utils/logger.js';
-import { Agent, AgentConfig, AgentTaskOptions, AgentExecutionResult, AnalysisResult, AnalyzeOptions } from '../types.js';
-import { executeDockerCommand } from '../../claude/docker/dockerExecutor.js';
+import { Agent, AgentConfig, AgentTaskOptions, AgentExecutionResult, AgentToolPolicy, AnalysisResult, AnalyzeOptions } from '../types.js';
 import { agentDockerImageExists } from '../../claude/docker/dockerImagePresence.js';
-import { buildAgentContainerResourceArgs, wrapDockerRunArgsWithRepoSetup } from '../../claude/docker/repoSetupWrapper.js';
+import { getAgentRuntime, runAgent } from '../runtime/registry.js';
+import { renderDockerRunArgs } from '../runtime/dockerRunArgs.js';
+import type { AgentRunSpec } from '../runtime/types.js';
+import { assembleVibeRunSpec } from './utils/vibeRunSpec.js';
 import { verifyWorktreeStructure, verifyWorktreePostExecution, setWorktreeOwnership, UsageLimitError } from '../../claude/claudeHelpers.js';
 import { isAgentCapacityError } from '../agentCapacity.js';
 import { resolveConfigPath, loadSettings, AgentConfigPathUnavailableError } from '../../config/configManager.js';
 import { persistLlmLog, createLlmLogFromAnalysis, buildTaskWorkRef, buildAnalysisWorkRef, formatUsageMetrics, resolveTaskLogAttribution } from '../../utils/llmLogger.js';
-import { buildAnalysisSafetySuffix, executeWithUsageTracking } from './utils/index.js';
+import { attachComputeUsage, buildAnalysisSafetySuffix, executeWithUsageTracking } from './utils/index.js';
 import { parseVibeConversationLog, parseVibeOutput } from './utils/vibeOutputParser.js';
-import { getAnalysisSandboxArgs, isSuccessfulVibeResult, splitVibeCliArgs, getDefaultVibeCliArgs, buildPromptWithRetryContext, buildLogMetadata, buildVibeFailureMessage, writeVibePromptFile, writeVibeSecretEnvFile, cleanupTempFile, buildVibeContainerName, resolveHostBindPath, getMistralApiKeyFromSettings, readLatestVibeSessionMessages, readLatestVibeSessionTokenUsage, ensureAnalysisWorkspace, prepareRuntimeHome, cleanupRuntimeHome, hasUsableVibeConfigDir, hasStructuredOutputArg } from './utils/vibeAgentHelpers.js';
+import { isSuccessfulVibeResult, splitVibeCliArgs, getDefaultVibeCliArgs, buildPromptWithRetryContext, buildLogMetadata, buildVibeFailureMessage, writeVibePromptFile, writeVibeSecretEnvFile, cleanupTempFile, buildVibeContainerName, resolveHostBindPath, getMistralApiKeyFromSettings, readLatestVibeSessionMessages, readLatestVibeSessionTokenUsage, ensureAnalysisWorkspace, prepareRuntimeHome, cleanupRuntimeHome, hasUsableVibeConfigDir, hasStructuredOutputArg, appendVibeExportDirArg, VIBE_CONTAINER_RUNTIME_HOME } from './utils/vibeAgentHelpers.js';
 import type { ExecutionType } from '../../utils/llmMetrics.types.js';
+import { AGENT_DEFAULT_VERSIONS } from '../version/types.js';
 import { DEFAULT_AGENT_EXECUTION_TIMEOUT_MS } from '../constants.js';
 import { NoDefaultModelConfiguredError } from '../../config/modelAliases.js';
 import { resolveAgentTerminationReason } from '../termination.js';
 import {
-    REPOSITORY_SCOUT_CONTAINER_ROOT,
     REPOSITORY_SCOUT_PREFIXED_MCP_TOOLS,
 } from './utils/repositoryScoutMcpServer.js';
-import { buildVibeDockerEnvVars } from './utils/vibeDockerEnvironment.js';
+import { buildVibeDockerEnvVars, vibeStdioSecretEnv } from './utils/vibeDockerEnvironment.js';
 
 export { UsageLimitError };
 export { parseVibeConversationLog, parseVibeOutput } from './utils/vibeOutputParser.js';
@@ -46,10 +49,12 @@ interface VibeDockerArgsParams {
     executionType?: string;
     maxTurns?: number;
     mode?: 'execute' | 'analysis';
+    remoteScratch?: boolean;
     promptFilePath?: string;
     envFilePath?: string;
     runtimeHomePath?: string;
     repositoryInspection?: boolean;
+    toolPolicy?: AgentToolPolicy;
 }
 
 export class VibeAgent implements Agent {
@@ -65,28 +70,26 @@ export class VibeAgent implements Agent {
     }
 
      
+    /** The capability map decides whether library items reach this runtime; skipped ones are recorded. */
     async executeTask(options: AgentTaskOptions): Promise<AgentExecutionResult> {
-        const { worktreePath, issueRef, prompt: customPrompt, model, isRetry = false, retryReason, onSessionId, onContainerId, taskId, prNumber, metadata } = options;
+        return executeWithExtensions(this.config, options, prepared => this.executeTaskWithoutExtensions(prepared));
+    }
+
+    private async executeTaskWithoutExtensions(options: AgentTaskOptions): Promise<AgentExecutionResult> {
+        assertToolPolicySupported(options);
+        const { worktreePath, issueRef, prompt: customPrompt, model, isRetry = false, retryReason, onSessionId, onContainerId, taskId, prNumber, metadata, toolPolicy } = options;
         const startTime = Date.now();
         const effectiveModel = model || this.config.defaultModel;
         const repository = `${issueRef.repoOwner}/${issueRef.repoName}`;
 
-        logger.info({
-            issueNumber: issueRef.number,
-            repository,
-            worktreePath,
-            dockerImage: this.config.dockerImage,
-            agentAlias: this.config.alias,
-            isRetry,
-            retryReason
-        }, isRetry ? 'Starting Vibe agent execution (RETRY)...' : 'Starting Vibe agent execution...');
+        logger.info({ issueNumber: issueRef.number, repository, worktreePath, dockerImage: this.config.dockerImage, agentAlias: this.config.alias, isRetry, retryReason }, isRetry ? 'Starting Vibe agent execution (RETRY)...' : 'Starting Vibe agent execution...');
 
         let promptFilePath: string | undefined;
         let envFilePath: string | undefined;
         let runtimeHomePath: string | undefined;
         try {
             // No native web switch: the restriction is best effort through the prompt.
-            const prompt = buildPromptWithRetryContext(withPromptOnlyToolPolicy(customPrompt, options.toolPolicy), isRetry, retryReason);
+            const prompt = buildPromptWithRetryContext(withPromptOnlyToolPolicy(customPrompt, toolPolicy), isRetry, retryReason);
             promptFilePath = writeVibePromptFile(prompt);
             const mistralApiKey = await this.getMistralApiKey();
             runtimeHomePath = prepareRuntimeHome(taskId);
@@ -94,7 +97,7 @@ export class VibeAgent implements Agent {
             const worktreeGitContent = verifyWorktreeStructure(worktreePath, issueRef.number);
             const { githubToken, gitMountArgs } = await prepareAgentGitAccess(options);
             envFilePath = writeVibeSecretEnvFile({ mistralApiKey, githubToken });
-            const dockerArgs = this.buildDockerArgs({
+            const runSpec = this.buildRunSpec({
                 worktreePath,
                 githubToken,
                 gitMountArgs,
@@ -104,11 +107,13 @@ export class VibeAgent implements Agent {
                 taskId,
                 promptFilePath,
                 envFilePath,
-                runtimeHomePath
+                runtimeHomePath, toolPolicy
             });
             const { result, usageMetrics } = await executeWithUsageTracking(
                 'vibe',
-                async () => executeDockerCommand('docker', dockerArgs, { agentAlias: this.config.alias, diagnostics: this.diagnosticContext(runtimeHomePath, mistralApiKey, githubToken),
+                async () => runAgent(this.config, runSpec, { agentAlias: this.config.alias, extensionAgentLaunch: !!options.extensions, diagnostics: this.diagnosticContext(runtimeHomePath, mistralApiKey, githubToken, toolPolicy),
+                    // MCP tokens and the VIBE_MCP_SERVERS catalog reach the runtime through its process environment.
+                    ...(toolPolicy && { extraEnvVars: vibeToolPolicyArgs(toolPolicy).env }),
                     timeout: this.timeoutMs,
                     cwd: worktreePath,
                     onSessionId,
@@ -119,21 +124,21 @@ export class VibeAgent implements Agent {
                     streamStderrToRedis: true,
                     preserveOutputOnTimeout: true,
                     model: effectiveModel,
-                    streamExtraOutput: () => readLatestVibeSessionMessages(runtimeHomePath)
+                    streamExtraOutput: this.usesVibe3() ? undefined : () => readLatestVibeSessionMessages(runtimeHomePath)
                 })
             );
 
             const executionTimeMs = Date.now() - startTime;
             const parsedOutput = parseVibeOutput(result.stdout);
             const conversationLog = parseVibeConversationLog(result.stdout);
-            const tokenUsage = parsedOutput.tokenUsage || readLatestVibeSessionTokenUsage(runtimeHomePath);
+            const tokenUsage = parsedOutput.tokenUsage || readLatestVibeSessionTokenUsage(runtimeHomePath, parsedOutput.sessionId);
             const modelUsed = parsedOutput.model || effectiveModel || 'unknown';
             const terminationReason = resolveAgentTerminationReason({ timedOut: result.timedOut, costCapExceeded: result.costCapExceeded, watchdogTrip: result.watchdogTrip, error: parsedOutput.error || result.stderr });
             const success = isSuccessfulVibeResult(result.exitCode, parsedOutput) && !terminationReason;
             const error = success ? undefined : buildVibeFailureMessage(result, parsedOutput);
             if (parsedOutput.sessionId && onSessionId) onSessionId(parsedOutput.sessionId);
 
-            const response: AgentExecutionResult = {
+            const response = attachComputeUsage<AgentExecutionResult>({
                 success,
                 executionTimeMs,
                 logs: result.stdout + (result.stderr ? `\n\nSTDERR:\n${result.stderr}` : ''),
@@ -150,7 +155,7 @@ export class VibeAgent implements Agent {
                 terminationReason,
                 tokenUsage,
                 usageMetrics: usageMetrics ?? undefined
-            };
+            }, result);
 
             const usage = formatUsageMetrics(usageMetrics);
             await persistLlmLog(createLlmLogFromAnalysis({
@@ -216,13 +221,13 @@ export class VibeAgent implements Agent {
             promptFilePath = writeVibePromptFile(analysisPrompt);
             const mistralApiKey = await this.getMistralApiKey();
             const repositoryInspection = !!readOnlyWorkspacePath && allowReadOnlyCommands;
-            const gitAccess = await prepareAnalysisGitAccess(options, analysisWorkspace);
+            const gitAccess = await prepareAnalysisGitAccess(options, analysisWorkspace, this.config);
             envFilePath = writeVibeSecretEnvFile({
                 mistralApiKey,
                 githubToken: gitAccess.githubToken,
             });
             runtimeHomePath = prepareRuntimeHome(taskId);
-            const dockerArgs = this.buildDockerArgs({
+            const runSpec = this.buildRunSpec({
                 worktreePath: analysisWorkspace,
                 ...gitAccess,
                 modelName: effectiveModel,
@@ -232,14 +237,16 @@ export class VibeAgent implements Agent {
                 executionType,
                 maxTurns: 5,
                 mode: 'analysis',
+                remoteScratch: !readOnlyWorkspacePath && !getAgentRuntime(this.config).capabilities.supportsBindMounts,
                 promptFilePath,
                 envFilePath,
                 runtimeHomePath,
                 repositoryInspection,
             });
+            runSpec.workspace.kind = readOnlyWorkspacePath ? 'repository' : 'scratch';
             const { result, usageMetrics } = await executeWithUsageTracking(
                 'vibe',
-                async () => executeDockerCommand('docker', dockerArgs, { agentAlias: this.config.alias, diagnostics: this.diagnosticContext(runtimeHomePath, mistralApiKey, gitAccess.githubToken),
+                async () => runAgent(this.config, runSpec, { agentAlias: this.config.alias, diagnostics: this.diagnosticContext(runtimeHomePath, mistralApiKey, gitAccess.githubToken),
                     timeout: timeoutMs ?? parseInt(process.env.VIBE_ANALYSIS_TIMEOUT_MS || '1800000', 10),
                     taskId,
                     model: effectiveModel
@@ -248,7 +255,7 @@ export class VibeAgent implements Agent {
             );
             const executionTimeMs = Date.now() - startTime;
             const parsedOutput = parseVibeOutput(result.stdout);
-            const tokenUsage = parsedOutput.tokenUsage || readLatestVibeSessionTokenUsage(runtimeHomePath);
+            const tokenUsage = parsedOutput.tokenUsage || readLatestVibeSessionTokenUsage(runtimeHomePath, parsedOutput.sessionId);
             const analysisText = (parsedOutput.summary || '').trim();
             const success = !result.timedOut && isSuccessfulVibeResult(result.exitCode, parsedOutput) && !!analysisText;
             const usage = formatUsageMetrics(usageMetrics);
@@ -333,23 +340,27 @@ export class VibeAgent implements Agent {
         return undefined;
     }
 
-    private getCliArgs(repositoryInspection: boolean): string[] {
+    private usesVibe3(): boolean {
+        return (this.config.cliVersionResolved || AGENT_DEFAULT_VERSIONS.vibe).startsWith('3.');
+    }
+
+    private getCliArgs(repositoryInspection: boolean, stream: boolean): string[] {
         const processArgs = process.env.VIBE_CLI_ARGS;
         const configuredArgs = processArgs ?? this.config.envVars?.VIBE_CLI_ARGS;
         const source = processArgs !== undefined ? 'process.env.VIBE_CLI_ARGS' : 'config.envVars.VIBE_CLI_ARGS';
         let args: string[];
         if (!configuredArgs?.trim()) {
-            args = getDefaultVibeCliArgs();
+            args = getDefaultVibeCliArgs(stream);
         } else {
             try { args = splitVibeCliArgs(configuredArgs); } catch (error) { throw new Error(`Invalid ${source}: ${(error as Error).message}`); }
             if (args.length === 0) {
-                args = getDefaultVibeCliArgs();
+                args = getDefaultVibeCliArgs(stream);
             } else if (!hasStructuredOutputArg(args)) {
                 const allowNoJson = process.env.VIBE_ALLOW_UNSTRUCTURED === '1' || this.config.envVars?.VIBE_ALLOW_UNSTRUCTURED === '1';
                 if (!allowNoJson) {
-                    throw new Error(`${source} does not include --output json. Structured output is required. Add --output json or set VIBE_ALLOW_UNSTRUCTURED=1 to override.`);
+                    throw new Error(`${source} requires structured output. Add --output json or --output streaming or set VIBE_ALLOW_UNSTRUCTURED=1 to override.`);
                 }
-                logger.warn({ source, args }, 'VIBE_CLI_ARGS override does not include --output json; structured output parsing may degrade');
+                logger.warn({ source, args }, 'VIBE_CLI_ARGS override does not select structured output; structured output parsing may degrade');
             }
         }
         if (repositoryInspection) {
@@ -375,12 +386,12 @@ export class VibeAgent implements Agent {
         }
     }
 
-    private diagnosticContext(nativeRoot: string | undefined, mistralApiKey?: string, githubToken?: string) {
+    private diagnosticContext(nativeRoot: string | undefined, mistralApiKey?: string, githubToken?: string, toolPolicy?: AgentToolPolicy) {
         const { configPath } = this.resolveOptionalConfigPath();
         const hasUsableConfig = !!configPath && hasUsableVibeConfigDir(configPath, mistralApiKey);
         return { provider: this.config.type, agent: this.config.id, configPath, nativeRoot,
             authenticationRoot: hasUsableConfig ? configPath : nativeRoot, nativeCredentialContextComplete: !hasUsableConfig,
-            credentials: { ...this.config.envVars, MISTRAL_API_KEY: mistralApiKey || '', GITHUB_TOKEN: githubToken || '' } };
+            credentials: { ...this.config.envVars, ...vibeStdioSecretEnv(toolPolicy), MISTRAL_API_KEY: mistralApiKey || '', GITHUB_TOKEN: githubToken || '' } };
     }
 
     private resolveCredentialsAndConfig(mistralApiKey?: string): { configPath: string | undefined; resolvedApiKey: string | undefined; hasUsableConfig: boolean; configMountArgs: string[] } {
@@ -396,41 +407,38 @@ export class VibeAgent implements Agent {
         return { configPath, resolvedApiKey, hasUsableConfig, configMountArgs: hasUsableConfig ? ['-v', `${configPath}:${CONTAINER_CONFIG_PATH}:ro`] : [] };
     }
 
-    private buildPromptMountArgs(promptFilePath: string | undefined, cliArgs: string[]): string[] {
-        if (!promptFilePath) return [];
-        const hostPromptPath = resolveHostBindPath(promptFilePath);
+    private buildCliAndPromptArgs({ repositoryInspection, mode, maxTurns, promptFilePath, runtimeHomePath }: { repositoryInspection: boolean; mode: string; maxTurns: number; promptFilePath?: string; runtimeHomePath?: string }): { cliArgs: string[]; promptMountArgs: string[] } {
+        const cliArgs = this.getCliArgs(repositoryInspection, mode === 'execute' && this.usesVibe3());
+        appendVibeExportDirArg(cliArgs, !!runtimeHomePath && this.usesVibe3());
+        if (!promptFilePath) return { cliArgs, promptMountArgs: [] };
+        if (!cliArgs.some(arg => arg === '--max-turns' || arg.startsWith('--max-turns='))) cliArgs.push('--max-turns', String(maxTurns));
         const containerPromptPath = '/home/node/propr-prompt.txt';
         cliArgs.push('--prompt-file', containerPromptPath);
-        return ['-v', `${hostPromptPath}:${containerPromptPath}:ro`];
+        return { cliArgs, promptMountArgs: ['-v', `${resolveHostBindPath(promptFilePath)}:${containerPromptPath}:ro`] };
     }
 
+    /** The `docker run` argv of {@link buildRunSpec}. */
     private buildDockerArgs(params: VibeDockerArgsParams): string[] {
+        return renderDockerRunArgs(this.buildRunSpec(params));
+    }
+
+    private buildRunSpec(params: VibeDockerArgsParams): AgentRunSpec {
         const { worktreePath, modelName, mistralApiKey, issueNumber, taskId, executionType, maxTurns = this.maxTurns, mode = 'execute', promptFilePath, envFilePath, runtimeHomePath, repositoryInspection = false } = params;
-        if (repositoryInspection && mode !== 'analysis') {
-            throw new Error('Repository inspection requires analysis mode');
-        }
+        if (repositoryInspection && mode !== 'analysis') throw new Error('Repository inspection requires analysis mode');
         const { configPath, hasUsableConfig, configMountArgs } = this.resolveCredentialsAndConfig(mistralApiKey);
         const cleanModelName = modelName?.includes(':') ? modelName.split(':').pop()! : modelName;
-        const mistralEnvFileArgs = envFilePath ? ['--env-file', envFilePath] : [];
-        const envVars = buildVibeDockerEnvVars(this.config, { cleanModelName, mode, maxTurns, runtimeHomePath, repositoryInspection });
+        const envVars = buildVibeDockerEnvVars(this.config, { cleanModelName, mode, maxTurns, runtimeHomePath, repositoryInspection, toolPolicy: params.toolPolicy });
 
         const containerName = buildVibeContainerName(this.config.alias, executionType || (issueNumber === 0 ? 'analysis' : `issue-${issueNumber}`), taskId, modelName);
         const workspaceMountMode = mode === 'analysis' ? 'ro' : 'rw';
-        const cliArgs = this.getCliArgs(repositoryInspection);
-        const promptMountArgs = this.buildPromptMountArgs(promptFilePath, cliArgs);
-        const runtimeHomeMountArgs = runtimeHomePath ? ['-v', `${resolveHostBindPath(runtimeHomePath)}:/tmp/propr-vibe-home:rw`] : [];
-        const dockerArgs: string[] = [
-            'run', '--rm', '--name', containerName, '--security-opt', 'no-new-privileges', '--network', 'bridge',
-            ...getAnalysisSandboxArgs(mode),
-            '-v', `${worktreePath}:${repositoryInspection ? REPOSITORY_SCOUT_CONTAINER_ROOT : '/home/node/workspace'}:${workspaceMountMode}`,
-            ...(repositoryInspection ? [] : params.gitMountArgs ?? buildAgentGitMountArgs(worktreePath, false, mode === 'analysis')),
-            ...configMountArgs, ...promptMountArgs, ...runtimeHomeMountArgs, ...mistralEnvFileArgs,
-            ...envVars, ...buildAgentGitCredentialArgs(), '-w', '/home/node/workspace', this.config.dockerImage, ...cliArgs
-        ];
+        const { cliArgs, promptMountArgs } = this.buildCliAndPromptArgs({ repositoryInspection, mode, maxTurns, promptFilePath, runtimeHomePath });
+        const runtimeHomeMountArgs = runtimeHomePath ? ['-v', `${resolveHostBindPath(runtimeHomePath)}:${VIBE_CONTAINER_RUNTIME_HOME}:rw`] : [];
         const cliArgsSource = (process.env.VIBE_CLI_ARGS ?? this.config.envVars?.VIBE_CLI_ARGS) ? 'custom' : 'default';
         logger.info({ issueNumber, agentAlias: this.config.alias, mode, dockerImage: this.config.dockerImage, configPath, configPathMounted: hasUsableConfig, workspaceMountMode, cliArgsSource, cliArgCount: cliArgs.length }, 'Docker args built for Vibe agent');
-        if (mode === 'analysis') return [dockerArgs[0], ...buildAgentContainerResourceArgs(), ...dockerArgs.slice(1)];
-        return wrapDockerRunArgsWithRepoSetup(dockerArgs, this.config.dockerImage, 'vibe');
+        return assembleVibeRunSpec({
+            config: this.config, name: containerName, mode, worktreePath, repositoryInspection, gitMountArgs: params.gitMountArgs, remoteScratch: params.remoteScratch,
+            configMountArgs, promptMountArgs, runtimeHomeMountArgs, envFilePath, envVars, cliArgs, toolPolicy: params.toolPolicy,
+        });
     }
 
 }

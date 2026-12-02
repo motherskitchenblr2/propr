@@ -11,6 +11,7 @@ import { createAgentFromConfig } from './createAgentFromConfig.js';
 import { isAwaitingWorkerImagePreparation } from './agentCliVersionState.js';
 import { instrumentAgentRuntimeEvents } from './agentRuntimeEvent.js';
 import { resolveDefaultAgentConfig, resolveUnifiedAgentImage } from './agentImagePreparation.js';
+import { dockerAgentRuntimeInUse } from './runtime/runtimeSelection.js';
 import { closeAgentImagePreparationQueue, enqueueAgentImagePreparation } from './agentImagePreparationQueue.js';
 import { isAgentImageDiskPressureError } from './agentImageBuildCapacity.js';
 import { UnifiedBaseImageState, inspectAgentImages, captureRuntimePackageStateVersion, hasRuntimePackageStateChanged } from './agentRegistryRuntimeState.js';
@@ -73,7 +74,14 @@ export class AgentRegistry {
      * work; first-use initialization and missing-image recovery use the
      * preparation path below so execution cannot remain permanently degraded.
      */
-    refresh(): Promise<void> { return this.requestRefresh(false); }
+    refresh({ afterConfigWrite = false }: { afterConfigWrite?: boolean } = {}): Promise<void> {
+        if (afterConfigWrite && this.pendingRefresh) {
+            // A refresh already in flight may have read the config before the commit.
+            const refreshCommittedConfig = () => this.requestRefresh(false);
+            return this.pendingRefresh.then(refreshCommittedConfig, refreshCommittedConfig);
+        }
+        return this.requestRefresh(false);
+    }
 
     /**
      * Prepares missing base and runtime-package images, then refreshes the
@@ -119,11 +127,11 @@ export class AgentRegistry {
             // Run migration to ensure all agents have version config
             await configManager.migrateAgentConfigs();
 
-            const configs = await configManager.loadAgents();
+            const configs = await configManager.loadAgents({ fresh: true });
 
             // Load the default_agent_alias from settings
             try {
-                const settings = await configManager.loadSettings();
+                const settings = await configManager.loadSettings({ fresh: true });
                 this.defaultAgentAlias = (settings as Record<string, unknown>).default_agent_alias as string || null;
             } catch {
                 this.defaultAgentAlias = null;
@@ -385,7 +393,9 @@ export class AgentRegistry {
     }
 
     private async registeredAgentImagesAvailable(): Promise<boolean> {
+        // Only Docker agents have an image to lose; Sprites agents never touch Docker.
         const images = [...new Set([...this.agents.values()]
+            .filter(agent => dockerAgentRuntimeInUse([agent.config]))
             .map(agent => agent.config.dockerImage)
             .filter(Boolean))];
         return inspectAgentImages(images);

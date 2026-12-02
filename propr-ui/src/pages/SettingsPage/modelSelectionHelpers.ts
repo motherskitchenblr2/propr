@@ -1,4 +1,5 @@
 import { formatModelName } from '../../utils/modelDisplay';
+import { describePiModel } from './piAgentFieldsUtils';
 import { AgentConfig } from '../../api/proprApi';
 import type { InstanceCatalogAgent } from '@propr/shared';
 import {
@@ -133,11 +134,27 @@ function toTitleCase(value: string): string {
 }
 
 function buildSyntheticGithubLabel(agentType: AgentType, modelId: string): string {
-  if (agentType === 'opencode') return buildDynamicLlmLabel(agentType, modelId);
+  // Dynamic models (OpenCode, Pi discovery) use the `llm-<agent>~<model>` label resolveLlmLabel routes back.
+  if (agentType === 'opencode' || agentType === 'pi') return buildDynamicLlmLabel(agentType, modelId);
   return `llm-${agentType}-${modelId.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')}`;
 }
 
 function buildSyntheticModel(agentType: AgentType, modelId: string): ModelInfo {
+  const piModel = agentType === 'pi' ? /^pi-([^/]+)\/(.+)$/.exec(modelId) : null;
+  if (piModel) {
+    // `pi-<provider>/<model>`: the model's readable name, the provider as Pi names it.
+    const leaf = piModel[2].slice(piModel[2].lastIndexOf('/') + 1);
+    return {
+      id: modelId,
+      name: describePiModel(modelId),
+      shortName: formatModelName(leaf),
+      shortAlias: leaf.toLowerCase().replace(/[^a-z0-9-]+/g, ''),
+      githubLabel: buildSyntheticGithubLabel(agentType, modelId),
+      contextWindow: '',
+      maxTokens: 0,
+      openRouterId: piModel[1] === 'openrouter' ? piModel[2] : '',
+    };
+  }
   const providerSeparator = modelId.includes('/') ? '/' : modelId.includes(':') ? ':' : '';
   const [provider, rawName] = providerSeparator ? modelId.split(providerSeparator, 2) : ['', modelId];
   const shortAlias = (rawName || modelId).toLowerCase().replace(/[^a-z0-9-]+/g, '');
@@ -155,8 +172,8 @@ function buildSyntheticModel(agentType: AgentType, modelId: string): ModelInfo {
   };
 }
 
-export function buildSelectableModels(agentType: AgentType, modelIds: string[]): ModelInfo[] {
-  const staticModels = AGENT_MODELS[agentType] || [];
+export function buildSelectableModels(agentType: AgentType, modelIds: string[], includeCatalog = true): ModelInfo[] {
+  const staticModels = includeCatalog ? AGENT_MODELS[agentType] || [] : [];
   const modelMap = new Map<string, ModelInfo>();
   for (const model of staticModels) modelMap.set(model.id, model);
   for (const modelId of modelIds) {

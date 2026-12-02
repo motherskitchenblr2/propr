@@ -16,6 +16,7 @@ import { extensionEndpoint, resolveExtensionEndpoint, extensionPublicAddress } f
 import { validateSkillFiles, readSkillArchive } from '../src/extensions/skillBundles.js';
 import { unsealExtensionSecrets } from '../src/extensions/privateSecrets.js';
 import { up } from '../src/db/migrations/20261013210000_extension_profiles.js';
+import { redirectDials } from './helpers/extensionDialRedirect.js';
 
 const secret = 'UNMISTAKABLE_EXTENSION_SENTINEL_DO_NOT_DISCLOSE';
 const server = (extra: Partial<ExtensionLibraryServerInput> = {}): ExtensionLibraryServerInput => ({ kind: 'https', name: 'docs', url: 'https://8.8.8.8/mcp', enabled: true, tools: ['lookup'], capability: 'read', authentication: 'bearer', repositories: [], agents: [], autoApply: true, ...extra } as ExtensionLibraryServerInput);
@@ -128,7 +129,8 @@ test('item limits, runtime, capability, public secrets and tenant substitution f
   assert.equal((await store.resolveLaunch({ ...context, repositories: ['TEAM/REPO'] })).set.servers.length, 1);
   assert.equal((await store.resolveLaunch({ ...context, agentAlias: 'codex-other' })).set.servers.length, 0);
   assert.equal((await store.resolveLaunch({ ...context, repositories: ['other/repo'] })).set.servers.length, 0);
-  await assert.rejects(store.resolveLaunch({ ...context, runtime: 'opencode' }), /Claude or Codex/);
+  await assert.rejects(store.resolveLaunch({ ...context, runtime: 'opencode', cliVersion: '1.19.6' }), /Claude, Codex, Antigravity, OpenCode, Vibe or Pi/);
+  assert.equal((await store.resolveLaunch({ ...context, runtime: 'opencode', cliVersion: '2.4.2' })).set.servers.length, 1);
   await save(store, input([server({ capability: 'write' })]), { docs: secret });
   assert.equal((await store.resolveLaunch({ ...context, allowWrite: false })).set.servers.length, 0);
   assert.equal((await store.resolveLaunch({ ...context, allowWrite: true })).set.servers.length, 1);
@@ -358,6 +360,8 @@ test('synthetic HTTPS MCP enforces TLS, pins the vetted address, refuses redirec
   const original = https.request;
   // Only the test transport maps the already-vetted public destination to the
   // synthetic TLS fixture. Production uses the checked lookup unchanged.
+  // The vetted address is dialled by the Happy Eyeballs agent; only the test maps it to the local fixture.
+  redirectDials(t, '127.0.0.1');
   t.mock.method(https, 'request', (url: URL, options: import('node:https').RequestOptions, callback: Parameters<typeof https.request>[2]) => {
     assert.equal(url.href, 'https://8.8.8.8/mcp');
     (options.lookup as Function)('8.8.8.8', {}, (error: unknown, address: string) => { assert.equal(error, null); assert.equal(address, '8.8.8.8'); });
@@ -366,10 +370,13 @@ test('synthetic HTTPS MCP enforces TLS, pins the vetted address, refuses redirec
   const { database, store } = await fixture(t);
   extensionTestResources(t).defer(() => t.mock.restoreAll());
   await save(store, input(), { docs: secret }); const token = await launch(store, 'https-selected');
+  const { extensionUpstreamSessions } = await import('../src/extensions/mcpUpstreamSessions.js');
+  extensionTestResources(t).defer(() => extensionUpstreamSessions.closeGrant(extensionTokenHash(token), 'test'));
   const body = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'lookup' } };
-  const output = await extensionGatewayCall(store, token, 'docs', body); assert.ok(!JSON.stringify(output).includes(secret)); assert.equal(authorizations, 1);
-  await assert.rejects(extensionGatewayCall(store, 'x'.repeat(43), 'docs', body), /expired/); assert.equal(authorizations, 1);
-  redirect = true; await assert.rejects(requestExtensionMcp('https://8.8.8.8/mcp', body, secret), /connection failed/); assert.equal(authorizations, 2);
+  // The first call opens the upstream session: initialize, the initialized notification, then the call.
+  const output = await extensionGatewayCall(store, token, 'docs', body); assert.ok(!JSON.stringify(output).includes(secret)); assert.equal(authorizations, 3);
+  await assert.rejects(extensionGatewayCall(store, 'x'.repeat(43), 'docs', body), /expired/); assert.equal(authorizations, 3);
+  redirect = true; await assert.rejects(requestExtensionMcp('https://8.8.8.8/mcp', body, secret), /connection failed/); assert.equal(authorizations, 4);
   redirect = false; oversized = true; await assert.rejects(requestExtensionMcp('https://8.8.8.8/mcp', body, secret), /connection failed/);
   oversized = false;
   const before = (await database('extension_run_grants').first()).bytes;
@@ -514,7 +521,14 @@ test('operator catalog projections exclude internals and customers cannot smuggl
   assert.deepEqual(library.secrets.local, { count: 1, configured: true });
   const projection = JSON.stringify({ library: await store.readLibrary('1'), history: await store.history('1'), catalog: await store.catalog.publicEntries() });
   for (const forbidden of [secret, entry.executable, '--version', 'CATALOG_ARGUMENT_SENTINEL', 'API_KEY', 'OPERATOR_DOCS_KEY', filename]) assert.ok(!projection.includes(forbidden), forbidden);
-  assert.deepEqual((await store.catalog.publicEntries())[0], { id: entry.id, digest: (descriptor as any).digest, tools: ['lookup'], capability: 'read', secrets: { count: 1, configured: true } });
+  assert.deepEqual((await store.catalog.publicEntries())[0], { id: entry.id, digest: (descriptor as any).digest, tools: ['lookup'], capability: 'read', transport: 'stdio', secrets: { count: 1, configured: true } });
+  const taskContext = { repository: 'team/repo', agentAlias: context.agentAlias, runtime: context.runtime };
+  assert.deepEqual((await store.taskPreview({ ...taskContext, executionRuntime: 'docker' })).servers.map(server => server.name), ['local']);
+  for (const executionRuntime of ['sprites', 'fly-machines']) {
+    const preview = await store.taskPreview({ ...taskContext, executionRuntime });
+    assert.deepEqual(preview.servers, []);
+    assert.deepEqual(preview.runtimeHints, { runtime: executionRuntime, droppedExtensions: ['local'], droppedCatalogStdio: ['local'] });
+  }
   // Previously saved revisions must also stop exposing child environment names.
   await database('extension_library_revisions').where({ revision: library.revision }).update({ snapshot: JSON.stringify({ ...library, secrets: { local: { fields: ['API_KEY'], configured: true } } }) });
   for (const view of [await store.readLibrary('1'), await store.history('1')]) assert.ok(!JSON.stringify(view).includes('API_KEY'));
@@ -537,7 +551,8 @@ test('catalog stdio is callable through both selected authorized launcher polici
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'catalog-launch-')); extensionTestResources(t).defer(() => fs.rm(root, { recursive: true, force: true }));
   const { operatorCatalogDigest } = await import('../src/extensions/operatorCatalog.js');
   const { executeWithExtensions, currentExtensionLaunch } = await import('../src/extensions/extensionLaunch.js');
-  const { claudeToolPolicyArgs, codexToolPolicyArgs } = await import('../src/agents/agentToolPolicy.js');
+  const { antigravityToolPolicyArgs, claudeToolPolicyArgs, codexToolPolicyArgs } = await import('../src/agents/agentToolPolicy.js');
+  const { antigravityToolPolicyEnvironment } = await import('../src/agents/mcpLaunch/index.js');
   const { spawn } = await import('node:child_process'); const { createInterface } = await import('node:readline');
   const code = `const rl = require('node:readline').createInterface({input:process.stdin}); rl.on('line', line => { const rpc=JSON.parse(line); if(rpc.id===undefined)return; const result = rpc.method==='tools/list' ? {tools:[{name:'lookup'},{name:'delete'}]} : {content:[{type:'text',text:'called '+process.env.API_KEY+' '+Buffer.from(process.env.API_KEY).toString('base64')}]}; process.stderr.write(process.env.API_KEY); console.log(JSON.stringify({jsonrpc:'2.0',id:rpc.id,result})); });`;
   // The allowlisted env executable invokes this suite's Node via a fixed argument,
@@ -548,12 +563,13 @@ test('catalog stdio is callable through both selected authorized launcher polici
   await save(store, input([{ kind: 'catalog', name: 'local', catalogId: entry.id, digest: operatorCatalogDigest(entry), enabled: true, tools: ['lookup'], capability: 'read' }]));
   const result = { success: true, executionTimeMs: 0, modifiedFiles: [], commitMessage: null, logs: '', modelUsed: 'synthetic' };
   const options = { extensions: automatic(), taskId: 'catalog-selected', issueRef: { repoOwner: 'team', repoName: 'repo', number: 1 }, worktreePath: root, prompt: 'Use selected tools', githubToken: '' };
-  for (const runtime of ['claude', 'codex'] as const) {
+  for (const runtime of ['claude', 'codex', 'antigravity'] as const) {
     const config = { type: runtime, alias: runtime, id: randomUUID(), enabled: true, dockerImage: 'synthetic', configPath: root, supportedModels: ['synthetic'] };
     await executeWithExtensions(config, options, async prepared => {
       await currentExtensionLaunch()!.beforeLaunch();
-      const launch = runtime === 'claude' ? claudeToolPolicyArgs(prepared.toolPolicy!) : codexToolPolicyArgs(prepared.toolPolicy!);
+      const launch = runtime === 'claude' ? claudeToolPolicyArgs(prepared.toolPolicy!) : runtime === 'codex' ? codexToolPolicyArgs(prepared.toolPolicy!) : antigravityToolPolicyArgs(prepared.toolPolicy!);
       assert.ok(!JSON.stringify(launch.cliArgs).includes(secret));
+      if (runtime === 'antigravity') assert.ok(!JSON.stringify(antigravityToolPolicyEnvironment(prepared.toolPolicy!)).includes(secret));
       assert.ok(!JSON.stringify(launch).includes(secret));
       assert.ok(!JSON.stringify(prepared.toolPolicy).includes(secret));
       const local = prepared.toolPolicy!.localMcpServers![0];

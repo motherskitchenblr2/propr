@@ -8,6 +8,8 @@ import {
   type AgentLoginSession,
 } from '../../api/agentLoginApi';
 import { ProviderLogo } from '../../components/ui/ProviderLogo';
+import type { AgentLoginOptions } from '@propr/shared';
+import PiLoginOptionsDialog from './PiLoginOptionsDialog';
 
 const POLL_INTERVAL_MS = 750;
 const URL_RE = /(https?:\/\/[^\s<>"']+)/g;
@@ -24,43 +26,31 @@ const FOCUSABLE_SELECTOR = [
 interface AgentLoginModalProps {
   agent: AgentConfig;
   onClose: () => void;
+  onPiLoginSucceeded?: () => void;
+}
+
+interface AgentLoginSessionModalProps extends AgentLoginModalProps {
+  loginOptions?: AgentLoginOptions;
 }
 
 function isActive(session?: AgentLoginSession): boolean {
   return Boolean(session && ACTIVE_STATUSES.has(session.status));
 }
 
-function statusLabel(session?: AgentLoginSession): string {
-  switch (session?.status) {
-    case 'starting':
-      return 'Starting';
-    case 'running':
-      return 'Waiting for login';
-    case 'succeeded':
-      return 'Authenticated';
-    case 'failed':
-      return 'Failed';
-    case 'cancelled':
-      return 'Cancelled';
-    case 'timed_out':
-      return 'Timed out';
-    default:
-      return 'Starting';
-  }
-}
+const STARTING_STATUS = { label: 'Starting', classes: 'border-amber-200 bg-amber-50 text-amber-700' };
+const FAILED_STATUS_CLASSES = 'border-red-200 bg-red-50 text-red-700';
+const LOGIN_STATUS: Record<AgentLoginSession['status'], typeof STARTING_STATUS> = {
+  starting: STARTING_STATUS,
+  running: { label: 'Waiting for login', classes: STARTING_STATUS.classes },
+  succeeded: { label: 'Authenticated', classes: 'border-green-200 bg-green-50 text-green-700' },
+  failed: { label: 'Failed', classes: FAILED_STATUS_CLASSES },
+  cancelled: { label: 'Cancelled', classes: 'border-gray-200 bg-gray-50 text-gray-600' },
+  timed_out: { label: 'Timed out', classes: FAILED_STATUS_CLASSES },
+};
 
-function statusClasses(session?: AgentLoginSession): string {
-  switch (session?.status) {
-    case 'succeeded':
-      return 'border-green-200 bg-green-50 text-green-700';
-    case 'failed':
-    case 'timed_out':
-      return 'border-red-200 bg-red-50 text-red-700';
-    case 'cancelled':
-      return 'border-gray-200 bg-gray-50 text-gray-600';
-    default:
-      return 'border-amber-200 bg-amber-50 text-amber-700';
-  }
+function loginSubtitle(agent: AgentConfig, session?: AgentLoginSession): string {
+  const target = `Credentials are saved to ${agent.configPath}`;
+  return session?.provider ? `${session.provider} · ${target}` : target;
 }
 
 function trimUrlPunctuation(value: string): { url: string; suffix: string } {
@@ -93,8 +83,9 @@ function LinkifiedOutput({ output }: { output: string }) {
   );
 }
 
-const AgentLoginModal: React.FC<AgentLoginModalProps> = ({ agent, onClose }) => {
+const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, onClose, loginOptions, onPiLoginSucceeded }) => {
   const [session, setSession] = useState<AgentLoginSession>();
+  const status = (session && LOGIN_STATUS[session.status]) || STARTING_STATUS;
   const [input, setInput] = useState('');
   const [requestError, setRequestError] = useState<string>();
   const [sending, setSending] = useState(false);
@@ -107,8 +98,16 @@ const AgentLoginModal: React.FC<AgentLoginModalProps> = ({ agent, onClose }) => 
   const outputRef = useRef<HTMLDivElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
-  const sessionId = session?.id;
-  const sessionStatus = session?.status;
+  const { id: sessionId, status: sessionStatus, output, error: sessionError } = session ?? {};
+  const loginError = requestError || sessionError;
+  // Antigravity's raw terminal treats LF as Ctrl+J and expects CR for Enter.
+  const enterKey = agent.type === 'antigravity' ? '\r' : '\n';
+
+  // Terminal output accumulates, so an earlier menu stays visible after the OAuth link arrives.
+  const terminalKeysHint = agent.type === 'antigravity' && sessionStatus === 'running' && output
+    && output.lastIndexOf('Select login method:') > output.lastIndexOf('https://')
+    ? 'Google OAuth is selected by default. Click the Enter button to continue.'
+    : 'Use these for provider and login-method menus.';
 
   const close = useCallback(async () => {
     if (closingRef.current) return;
@@ -124,6 +123,17 @@ const AgentLoginModal: React.FC<AgentLoginModalProps> = ({ agent, onClose }) => 
     }
     onClose();
   }, [agent.id, onClose]);
+
+  const lastReportedSuccess = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (agent.type !== 'pi' || sessionStatus !== 'succeeded' || !sessionId || lastReportedSuccess.current === sessionId) return;
+    lastReportedSuccess.current = sessionId;
+    const provider = session?.provider ?? loginOptions?.provider;
+    if (provider) {
+      try { localStorage.setItem(`pi-last-login:${agent.id}`, provider); } catch { /* Storage can be disabled. */ }
+    }
+    onPiLoginSucceeded?.();
+  }, [agent.id, agent.type, sessionId, sessionStatus, session?.provider, loginOptions?.provider, onPiLoginSucceeded]);
 
   useEffect(() => {
     sessionRef.current = session;
@@ -148,7 +158,7 @@ const AgentLoginModal: React.FC<AgentLoginModalProps> = ({ agent, onClose }) => 
     startAgentIdRef.current = agent.id;
 
     let disposed = false;
-    startPromiseRef.current ??= startAgentLogin(agent.id);
+    startPromiseRef.current ??= loginOptions ? startAgentLogin(agent.id, loginOptions) : startAgentLogin(agent.id);
     const startPromise = startPromiseRef.current;
     void startPromise
       .then(next => {
@@ -187,6 +197,8 @@ const AgentLoginModal: React.FC<AgentLoginModalProps> = ({ agent, onClose }) => 
       }, 0);
       cancelTimerRef.current = { id: timerId, agentId: agent.id };
     };
+    // Options are chosen once, before this modal mounts.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agent.id]);
 
   useEffect(() => {
@@ -222,7 +234,7 @@ const AgentLoginModal: React.FC<AgentLoginModalProps> = ({ agent, onClose }) => 
     if (outputRef.current) {
       outputRef.current.scrollTop = outputRef.current.scrollHeight;
     }
-  }, [session?.output]);
+  }, [output]);
 
   useEffect(() => {
     if (sessionStatus === 'running') inputRef.current?.focus();
@@ -278,7 +290,7 @@ const AgentLoginModal: React.FC<AgentLoginModalProps> = ({ agent, onClose }) => 
 
   const submitInput = (event: React.FormEvent) => {
     event.preventDefault();
-    void sendTerminalInput(`${input}\n`, true);
+    void sendTerminalInput(`${input}${enterKey}`, true);
   };
 
   return (
@@ -304,11 +316,13 @@ const AgentLoginModal: React.FC<AgentLoginModalProps> = ({ agent, onClose }) => 
               <h2 id="agent-login-title" className="truncate text-lg font-semibold text-gray-900">
                 Log in to {agent.alias}
               </h2>
-              <p className="truncate text-xs text-gray-500">Credentials are saved to {agent.configPath}</p>
+              <p className="truncate text-xs text-gray-500">
+                {loginSubtitle(agent, session)}
+              </p>
             </div>
           </div>
-          <span className={`ml-3 rounded-full border px-2.5 py-1 text-xs font-medium ${statusClasses(session)}`}>
-            {statusLabel(session)}
+          <span className={`ml-3 rounded-full border px-2.5 py-1 text-xs font-medium ${status.classes}`}>
+            {status.label}
           </span>
         </div>
 
@@ -323,17 +337,17 @@ const AgentLoginModal: React.FC<AgentLoginModalProps> = ({ agent, onClose }) => 
             className="min-h-52 flex-1 overflow-auto rounded-md bg-slate-950 p-4 font-mono text-xs leading-5 text-slate-200"
           >
             <pre className="whitespace-pre-wrap break-words font-inherit">
-              {session?.output ? <LinkifiedOutput output={session.output} /> : 'Starting login container…'}
+              {output ? <LinkifiedOutput output={output} /> : 'Starting login container…'}
             </pre>
           </div>
 
-          {(requestError || session?.error) && (
+          {loginError && (
             <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
-              {requestError || session?.error}
+              {loginError}
             </div>
           )}
 
-          {session?.status === 'succeeded' && (
+          {sessionStatus === 'succeeded' && (
             <div className="rounded-md border border-green-200 bg-green-50 px-3 py-2 text-sm text-green-700">
               Login completed. New jobs can now use these credentials.
             </div>
@@ -346,7 +360,7 @@ const AgentLoginModal: React.FC<AgentLoginModalProps> = ({ agent, onClose }) => 
               id="agent-login-input"
               value={input}
               onChange={event => setInput(event.target.value)}
-              disabled={session?.status !== 'running' || sending}
+              disabled={sessionStatus !== 'running' || sending}
               autoComplete="off"
               spellCheck={false}
               placeholder="Confirmation code, response, or blank for Enter"
@@ -354,7 +368,7 @@ const AgentLoginModal: React.FC<AgentLoginModalProps> = ({ agent, onClose }) => 
             />
             <button
               type="submit"
-              disabled={session?.status !== 'running' || sending}
+              disabled={sessionStatus !== 'running' || sending}
               className="rounded-md bg-primary-600 px-4 py-2 text-sm font-medium text-white hover:bg-primary-700 disabled:cursor-not-allowed disabled:bg-gray-300"
             >
               {sending ? 'Sending…' : 'Send'}
@@ -366,20 +380,20 @@ const AgentLoginModal: React.FC<AgentLoginModalProps> = ({ agent, onClose }) => 
             {[
               { label: '↑', value: '\u001b[A', title: 'Up arrow' },
               { label: '↓', value: '\u001b[B', title: 'Down arrow' },
-              { label: 'Enter', value: '\n', title: 'Enter' },
+              { label: 'Enter', value: enterKey, title: 'Enter' },
             ].map(key => (
               <button
                 key={key.title}
                 type="button"
                 aria-label={key.title}
                 onClick={() => void sendTerminalInput(key.value)}
-                disabled={session?.status !== 'running' || sending}
+                disabled={sessionStatus !== 'running' || sending}
                 className="rounded border border-gray-300 bg-white px-2 py-1 font-mono text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:bg-gray-100 disabled:text-gray-400"
               >
                 {key.label}
               </button>
             ))}
-            <span className="ml-1">Use these for provider and login-method menus.</span>
+            <span className="ml-1">{terminalKeysHint}</span>
           </div>
         </div>
 
@@ -395,6 +409,27 @@ const AgentLoginModal: React.FC<AgentLoginModalProps> = ({ agent, onClose }) => 
       </div>
     </div>
   );
+};
+
+/**
+ * Pi signs in to one provider per login, so its provider and method are chosen
+ * before the login container starts. Other agents start immediately.
+ */
+const AgentLoginModal: React.FC<AgentLoginModalProps> = ({ agent, onClose, onPiLoginSucceeded }) => {
+  // Options belong to the agent they were chosen for.
+  const [chosen, setChosen] = useState<{ agentId: string; options: AgentLoginOptions }>();
+  const loginOptions = chosen?.agentId === agent.id ? chosen.options : undefined;
+  if (agent.type === 'pi' && !loginOptions) {
+    return (
+      <PiLoginOptionsDialog
+        key={agent.id}
+        agent={agent}
+        onStart={options => setChosen({ agentId: agent.id, options })}
+        onClose={onClose}
+      />
+    );
+  }
+  return <AgentLoginSessionModal agent={agent} onClose={onClose} loginOptions={loginOptions} onPiLoginSucceeded={onPiLoginSucceeded} />;
 };
 
 export default AgentLoginModal;

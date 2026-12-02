@@ -26,7 +26,10 @@ await mock.module('../packages/core/src/db/connection.js', { namedExports: {
         async first() { return { task_id: 'task-2683' }; },
         insert(value: Record<string, unknown> | Array<Record<string, unknown>>) {
             persisted.push({ table, value });
-            return Object.assign(Promise.resolve(), { returning: async () => [{ execution_id: 'execution-2683' }] });
+            return Object.assign(Promise.resolve(), {
+                returning: async () => [{ execution_id: 'execution-2683' }],
+                onConflict: () => ({ ignore: async () => undefined }),
+            });
         },
     }),
 } });
@@ -48,6 +51,9 @@ const { recordLLMMetrics } = await import('../packages/core/src/utils/llmMetrics
 const { parseCodexStreamOutput } = await import('../packages/core/src/codex/codexHelpers.js');
 const { sumAntigravityStepUsage } = await import('../packages/core/src/agents/impl/antigravityGoalStream.js');
 const { sumAntigravitySegmentUsage } = await import('../packages/core/src/agents/impl/antigravityNativeGoal.js');
+const { parseAntigravityJsonl } = await import('../packages/core/src/agents/impl/utils/antigravityOutputParser.js');
+const { buildAntigravityConversationLog } = await import('../packages/core/src/agents/impl/utils/antigravityConversationLog.js');
+const { readFileSync } = await import('node:fs');
 
 beforeEach(() => { persisted.length = 0; redisWrites.length = 0; errors.length = 0; queueConstructions = 0; pricing = null; costInputs.length = 0; });
 
@@ -194,4 +200,48 @@ test('an Antigravity goal whose cache count covers only its first segment prices
     assert.equal(costInputs[0].inputTokens, 200_000);
     assert.equal(costInputs[0].cacheReadTokens, 900_000);
     assert.equal(costInputs[0].totalInputWithCache, 1_100_000);
+});
+
+test('compute usage is stored on the execution row beside the token cost, and leaves no columns without one', async () => {
+    const computeUsage = {
+        runtime: 'sprites', queueMs: 3000, provisioningMs: 1250, restoreMs: 65, wallTimeMs: 61_500.4, cpuSeconds: 42.5, peakMemoryBytes: 1_073_741_824, avgMemoryBytes: 536_870_912,
+        costUsd: 0.0123, costSource: 'rate_table' as const,
+    };
+    await recordLLMMetrics({ model: 'test-model', success: true, sessionId: 'session-compute', executionTime: 1000, conversationLog: [], computeUsage },
+        { repoOwner: 'integry', repoName: 'propr', number: 3762 }, { taskId: 'task-3762', correlationId: 'correlation-compute' });
+    assert.deepEqual(errors, []);
+    const row = persisted[0].value as Record<string, unknown>;
+    assert.deepEqual(Object.fromEntries(Object.entries(row).filter(([key]) => key.startsWith('compute_'))), {
+        compute_runtime: 'sprites', compute_queue_ms: 3000, compute_provisioning_ms: 1250, compute_restore_ms: 65, compute_wall_time_ms: 61_500, compute_cpu_seconds: 42.5, compute_peak_memory_bytes: 1_073_741_824,
+        compute_avg_memory_bytes: 536_870_912, compute_cost_usd: 0.0123, compute_cost_source: 'rate_table',
+    });
+
+    persisted.length = 0;
+    await recordLLMMetrics({ model: 'test-model', success: true, sessionId: 'session-no-compute', executionTime: 1000, conversationLog: [] },
+        { repoOwner: 'integry', repoName: 'propr', number: 3762 }, { taskId: 'task-3762', correlationId: 'correlation-no-compute' });
+    assert.equal(Object.keys(persisted[0].value as Record<string, unknown>).some(key => key.startsWith('compute_')), false);
+});
+
+test('an Antigravity implementation trace persists every transcript step, tool calls included', async () => {
+    const transcript = readFileSync(new URL('./fixtures/antigravity/agy-1.5-transcript-tools.jsonl', import.meta.url), 'utf8');
+    const conversationLog = buildAntigravityConversationLog(parseAntigravityJsonl(transcript).conversationLog) as never[];
+    await recordLLMMetrics({
+        model: 'antigravity-gemini-3.8-flash', success: true, sessionId: 'agy-conversation', executionTime: 1000,
+        tokenUsage: { input_tokens: 100, output_tokens: 10 }, conversationLog,
+    }, { repoOwner: 'integry', repoName: 'propr', number: 3830 }, { taskId: 'task-3830', correlationId: 'correlation-3830' });
+    assert.deepEqual(errors, []);
+    const details = persisted.find(entry => entry.table === 'llm_execution_details')?.value as Array<Record<string, unknown>>;
+    assert.ok(details);
+    const toolUses = details.filter(detail => detail.tool_name);
+    assert.deepEqual(toolUses.map(detail => detail.tool_name), ['RUN_COMMAND', 'RUN_COMMAND', 'GENERIC', 'LIST_DIRECTORY', 'RUN_COMMAND']);
+    assert.equal(toolUses[0].tool_input, JSON.stringify({ command: 'node --test' }));
+    const results = details.filter(detail => String(detail.content).includes('"tool_result"'));
+    // The RUNNING step keeps its call but gets no fabricated result.
+    assert.equal(results.length, toolUses.length - 1);
+    assert.ok(!results.some(detail => String(detail.content).includes('antigravity-step-23')));
+    assert.deepEqual(results.map(detail => detail.is_error), [false, false, true, false]);
+    // The model-request error step is persisted as an error, not dropped.
+    assert.ok(details.some(detail => detail.event_type === 'error' && detail.is_error === true && String(detail.content).includes('redacted error')));
+    // Persisting the steps must not double count the run's reported usage.
+    assert.equal((persisted[0].value as Record<string, unknown>).input_tokens, 100);
 });

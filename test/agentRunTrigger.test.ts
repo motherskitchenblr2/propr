@@ -77,7 +77,7 @@ describe('triggerAgentRun', () => {
     database = await openDatabase();
     queue = fakeQueue();
     repos = [repo('acme/app'), repo('acme/lib')];
-    agents = [agent(), agent({ id: 'agent-ag', type: 'antigravity', alias: 'gemini', supportedModels: ['pro'] })];
+    agents = [agent(), agent({ id: 'agent-ag', type: 'opencode', cliVersion: '1.19.6', alias: 'gemini', supportedModels: ['pro'] })];
     synthetic = [];
   });
   afterEach(async () => { await database.destroy(); });
@@ -255,7 +255,7 @@ describe('validateAgentDefinitionRuntime', () => {
   };
   const deps: AgentRunTriggerDependencies = {
     loadRepos: async () => [repo('acme/app'), repo('acme/off', false)],
-    loadAgents: async () => [agent(), agent({ id: 'agent-ag', type: 'antigravity', alias: 'gemini', supportedModels: ['pro'] }),
+    loadAgents: async () => [agent(), agent({ id: 'agent-ag', type: 'opencode', cliVersion: '1.19.6', alias: 'gemini', supportedModels: ['pro'] }),
       agent({ id: 'agent-off', alias: 'off', enabled: false })],
     loadSyntheticAgents: async () => [syntheticAgent],
   };
@@ -299,7 +299,7 @@ describe('validateAgentDefinitionRuntime', () => {
     const withDefault = (agents: AgentConfig[], alias: string | null) => (overrides: Partial<StoredAgentDefinition>) =>
       validateAgentDefinitionRuntime({ ...base, agentAlias: null, modelName: null, ...overrides },
         { ...deps, loadAgents: async () => agents, loadDefaultAgentAlias: async () => alias });
-    const gemini = agent({ id: 'agent-ag', type: 'antigravity', alias: 'gemini', supportedModels: ['pro'] });
+    const gemini = agent({ id: 'agent-ag', type: 'opencode', cliVersion: '1.19.6', alias: 'gemini', supportedModels: ['pro'] });
 
     const geminiDefault = withDefault([agent(), gemini], 'gemini');
     assert.match(await geminiDefault({ capabilities: ['propr_mcp'] }) ?? '', /default agent does not support propr_mcp/);
@@ -309,21 +309,42 @@ describe('validateAgentDefinitionRuntime', () => {
 
     assert.equal(await withDefault([agent(), gemini], 'claude')({ autonomyMode: 'auto' }), null);
     // The `default` alias is the fallback, and a disabled configured default is skipped like in the registry.
-    assert.match(await withDefault([agent(), agent({ id: 'd', type: 'antigravity', alias: 'default' })], null)(
+    assert.match(await withDefault([agent(), agent({ id: 'd', type: 'opencode', cliVersion: '1.19.6', alias: 'default' })], null)(
       { capabilities: ['propr_mcp'] }) ?? '', /propr_mcp/);
-    assert.equal(await withDefault([agent({ alias: 'default' }), agent({ id: 'g', type: 'antigravity', alias: 'gemini',
+    assert.equal(await withDefault([agent({ alias: 'default' }), agent({ id: 'g', type: 'opencode', cliVersion: '1.19.6', alias: 'gemini',
       enabled: false })], 'gemini')({ capabilities: ['propr_mcp'] }), null);
     assert.match(await withDefault([agent(), gemini], null)({ capabilities: ['propr_mcp'] }) ?? '', /No default agent/);
     // With no agents configured the registry falls back to an environment Claude agent.
     assert.equal(await withDefault([], null)({ capabilities: ['propr_mcp'] }), null);
   });
 
-  test('added extensions require a qualified direct or default runtime even without propr_mcp', async () => {
+  test('added extensions require a qualified direct or default runtime even without propr_mcp', async t => {
+    const original = process.env.PROPR_AGENT_RUNTIME;
+    process.env.PROPR_AGENT_RUNTIME = 'sprites';
+    t.after(() => {
+      if (original === undefined) delete process.env.PROPR_AGENT_RUNTIME;
+      else process.env.PROPR_AGENT_RUNTIME = original;
+    });
     const extensions = { servers: ['docs'], skills: [] };
     assert.equal(await check({ extensions }), null);
-    assert.match(await check({ extensions, agentAlias: 'gemini', modelName: 'pro' }) ?? '', /Claude or Codex/);
-    assert.match(await check({ extensions, agentAlias: 'pool', modelName: 'mixed' }) ?? '', /direct Claude or Codex/);
-    assert.match(await validateAgentDefinitionRuntime({ ...base, extensions, agentAlias: null, modelName: null }, { ...deps, loadDefaultAgentAlias: async () => 'gemini' }) ?? '', /Claude or Codex/);
+    const { registerAgentRuntime } = await import('../packages/core/src/agents/runtime/registry.ts');
+    registerAgentRuntime('worker-custom', () => { throw new Error('API constructed a runtime'); });
+    const sprites = { ...deps, loadAgents: async () => [{ ...agent(), runtime: 'sprites' }], loadDefaultAgentAlias: async () => 'claude' };
+    for (const selection of [{}, { agentAlias: null, modelName: null }]) {
+      for (const runtime of [undefined, 'docker', 'worker-custom']) {
+        assert.equal(await validateAgentDefinitionRuntime({ ...base, extensions, ...selection }, {
+          ...sprites, loadAgents: async () => [agent({ runtime })],
+        }), null);
+      }
+      // Sprites applies skill bundles and URL servers; the worker refuses an added package server by name at launch.
+      assert.equal(await validateAgentDefinitionRuntime({ ...base, extensions, ...selection }, sprites), null);
+    }
+    const { extensionRuntimeRefusal } = await import('../packages/core/src/agents/runtime/registry.ts');
+    assert.match(extensionRuntimeRefusal({ kind: 'bare', capabilities: {} }) ?? '', /bare.*does not support extensions/);
+    assert.equal(extensionRuntimeRefusal({ kind: 'sprites', capabilities: { extensions: { skills: true, remoteMcp: true, packageMcp: false } } }), undefined);
+    assert.match(await check({ extensions, agentAlias: 'gemini', modelName: 'pro' }) ?? '', /Claude, Codex, Antigravity, OpenCode, Vibe or Pi/);
+    assert.match(await check({ extensions, agentAlias: 'pool', modelName: 'mixed' }) ?? '', /direct Claude, Codex, Antigravity, OpenCode, Vibe or Pi/);
+    assert.match(await validateAgentDefinitionRuntime({ ...base, extensions, agentAlias: null, modelName: null }, { ...deps, loadDefaultAgentAlias: async () => 'gemini' }) ?? '', /Claude, Codex, Antigravity, OpenCode, Vibe or Pi/);
     assert.equal(await validateAgentDefinitionRuntime({ ...base, extensions, agentAlias: null, modelName: null }, { ...deps, loadDefaultAgentAlias: async () => 'claude' }), null);
     // Without added items, library items that apply automatically never block another runtime.
     assert.equal(await check({ extensions: { servers: [], skills: [] }, agentAlias: 'gemini', modelName: 'pro' }), null);
@@ -333,9 +354,9 @@ describe('validateAgentDefinitionRuntime', () => {
     const withAgents = (agents: AgentConfig[]) => validateAgentDefinitionRuntime(
       { ...base, agentAlias: 'pool', modelName: 'mixed', capabilities: ['propr_mcp'] }, { ...deps, loadAgents: async () => agents });
     assert.equal(await withAgents([agent(),
-      agent({ id: 'agent-ag', type: 'antigravity', alias: 'gemini', supportedModels: ['pro'], enabled: false })]), null);
+      agent({ id: 'agent-ag', type: 'opencode', cliVersion: '1.19.6', alias: 'gemini', supportedModels: ['pro'], enabled: false })]), null);
     assert.match(await withAgents([agent({ enabled: false }),
-      agent({ id: 'agent-ag', type: 'antigravity', alias: 'gemini', supportedModels: ['pro'], enabled: false })]) ?? '', /propr_mcp/);
+      agent({ id: 'agent-ag', type: 'opencode', cliVersion: '1.19.6', alias: 'gemini', supportedModels: ['pro'], enabled: false })]) ?? '', /propr_mcp/);
   });
 });
 

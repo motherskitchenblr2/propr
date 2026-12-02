@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { after, test } from 'node:test';
-import { closeConnection, shutdownQueue, type AgentConfig, type AnalysisResult } from '@propr/core';
+import { AntigravityAgent, closeConnection, shutdownQueue, type AgentConfig, type AnalysisResult } from '@propr/core';
 import { agentHealthModel, createAgentHealthCheck } from '../services/agentHealthCheck.js';
 
 const config: AgentConfig = {
@@ -17,7 +20,8 @@ test('probes use configured lightweight models for each provider and respect cus
     ['claude', ['claude-opus-5-5', 'claude-haiku-4-5-20251001'], 'claude-haiku-4-5-20251001'],
     ['claude', ['claude-opus-5-5', 'claude-haiku-4-5-20251001', 'claude-haiku-5-5'], 'claude-haiku-5-5'],
     ['claude', ['claude-opus-5-5', 'claude-sonnet-5-5'], 'claude-sonnet-5-5'],
-    ['antigravity', ['antigravity-gemini-4-argon', 'antigravity-gemini-3.8-flash'], 'antigravity-gemini-3.8-flash'],
+    ['antigravity', ['antigravity-gemini-4-argon', 'antigravity-gemini-4-hydrogen', 'antigravity-gemini-3.8-flash'], 'antigravity-gemini-4-hydrogen'],
+    ['antigravity', ['antigravity-gemini-4-argon', 'antigravity-gemini-3.8-flash'], 'antigravity-gemini-4-argon'],
     ['antigravity', ['antigravity-claude-opus-5.5', 'antigravity-gemini-3.8-flash'], 'antigravity-gemini-3.8-flash'],
     ['opencode', ['opencode-big-pickle', 'opencode-deepseek-v4.1-flash-free'], 'opencode-deepseek-v4.1-flash-free'],
     ['vibe', ['zai-glm-5-3', 'mistral-medium-3.5'], 'mistral-medium-3.5'],
@@ -162,6 +166,8 @@ test('distinguishes authentication, quota, HTTP 429, and unrelated failures for 
     ['HTTP 429: Too many requests. Please log in again.', 'rate_limit'],
     ['RESOURCE_EXHAUSTED', 'rate_limit'],
     ['Quota exhausted', 'rate_limit'],
+    ['Antigravity authentication-related configuration found\nerror: invalid model selection (--model "gemini-3.8-flash-medium"): model gemini-3.8-flash-medium is not recognized as a known model', 'unknown'],
+    ['Antigravity authentication-related configuration found\nDocker execution timed out', 'unknown'],
     ['Docker execution timed out', 'unknown'],
   ] as const) {
     const check = createAgentHealthCheck({
@@ -175,4 +181,188 @@ test('distinguishes authentication, quota, HTTP 429, and unrelated failures for 
     createAgent: () => ({ analyze: async () => { throw Object.assign(new Error('Request failed'), { status: 429 }); } }),
   });
   assert.equal((await check(config.id))?.errorCode, 'rate_limit');
+});
+
+test('Pi checks the default model provider without running a prompt', async () => {
+  const pi: AgentConfig = {
+    id: 'pi', type: 'pi', alias: 'pi', enabled: true, configPath: '~/.pi/agent', dockerImage: 'propr/agent:test',
+    supportedModels: ['pi-openrouter/mistralai/devstral-2512', 'pi-anthropic/claude-sonnet-5-5'], defaultModel: 'pi-openrouter/mistralai/devstral-2512',
+  };
+  const outcomes = [
+    { status: 'ready', provider: 'openrouter', authType: 'api_key' },
+    { status: 'not_ready', provider: 'openrouter', reason: 'credentials_not_configured', message: 'Pi has no credentials for openrouter.' },
+    { status: 'invalid', provider: 'openrouter', reason: 'invalid_state', message: 'Pi\'s openrouter credentials are invalid (invalid_state).' },
+    { status: 'not_ready', provider: 'openrouter', reason: 'provider_not_found', message: 'Pi does not know the provider "openrouter".' },
+  ] as const;
+  const checkedModels: string[] = [];
+  const check = createAgentHealthCheck({
+    loadAgents: async () => [pi],
+    createAgent: () => ({
+      analyze: async () => { throw new Error('A credential check must not run a prompt'); },
+      checkCredentials: async (model: string) => { checkedModels.push(model); return outcomes[checkedModels.length - 1]; },
+    }),
+  });
+  // The response is what the route serializes: assert it after a JSON round trip.
+  const response = async (fresh: boolean) => JSON.parse(JSON.stringify(await check('pi', fresh)));
+  assert.deepEqual(await response(false), {
+    agentId: 'pi', model: pi.defaultModel, status: 'ready', credentials: { status: 'ready', provider: 'openrouter' },
+  });
+  const notReady = await response(true);
+  assert.equal(notReady.status, 'error', 'the generic health status is unchanged');
+  assert.equal(notReady.errorCode, 'auth_required');
+  assert.deepEqual(notReady.credentials, { status: 'not_ready', provider: 'openrouter', reason: 'credentials_not_configured' });
+  assert.match(notReady.error ?? '', /no credentials for openrouter/);
+  const invalid = await response(true);
+  assert.equal(invalid.status, 'error');
+  assert.equal(invalid.errorCode, 'auth_required');
+  assert.deepEqual(invalid.credentials, { status: 'invalid', provider: 'openrouter', reason: 'invalid_state' }, 'an unusable login is told apart from a missing one');
+  assert.match(invalid.error ?? '', /invalid/);
+  const unknownProvider = await response(true);
+  assert.equal(unknownProvider.errorCode, 'unknown', 'an unknown provider is not a login problem');
+  assert.deepEqual(unknownProvider.credentials, { status: 'not_ready', provider: 'openrouter', reason: 'provider_not_found' });
+  assert.deepEqual(checkedModels, Array(4).fill(pi.defaultModel));
+  assert.equal(agentHealthModel({ ...pi, defaultModel: undefined }), pi.supportedModels[0]);
+  assert.equal(agentHealthModel({ ...pi, defaultModel: undefined, supportedModels: [] }), undefined);
+});
+
+test('Pi rechecks readiness when the default provider changes during the credential probe', async () => {
+  const anthropic = 'pi-anthropic/claude-sonnet-5-5';
+  const openrouter = 'pi-openrouter/mistralai/devstral-2512';
+  let pi: AgentConfig = { ...config, id: 'pi', type: 'pi', supportedModels: [anthropic, openrouter], defaultModel: anthropic };
+  const checkedModels: string[] = [];
+  let finish!: () => void;
+  const check = createAgentHealthCheck({
+    loadAgents: async () => [pi],
+    createAgent: () => ({
+      analyze: async () => { throw new Error('A credential check must not run a prompt'); },
+      checkCredentials: async model => {
+        checkedModels.push(model);
+        if (model === anthropic) {
+          await new Promise<void>(resolve => { finish = resolve; });
+          return { status: 'ready', provider: 'anthropic' };
+        }
+        return { status: 'not_ready', provider: 'openrouter' };
+      },
+    }),
+  });
+  const pending = check(pi.id);
+  await new Promise(resolve => setImmediate(resolve));
+  pi = { ...pi, defaultModel: openrouter };
+  finish();
+  assert.deepEqual(await pending, {
+    agentId: 'pi', model: openrouter, status: 'error', errorCode: 'auth_required', error: 'Credentials are not configured.',
+    credentials: { status: 'not_ready', provider: 'openrouter' },
+  });
+  assert.deepEqual(checkedModels, [anthropic, openrouter]);
+});
+
+test('remote Pi readiness reports credentials by provider and only an explicit recheck runs Pi', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-pi-remote-health-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const model = 'pi-anthropic/claude-opus-5-5';
+  const astra = 'pi-openai-codex/gpt-6.2-astra';
+  let pi: AgentConfig = { ...config, id: 'pi', type: 'pi', configPath: dir, defaultModel: model, supportedModels: [model, astra] };
+  const auth = path.join(dir, 'auth.json');
+  for (const runtime of ['sprites', 'fly-machines'] as const) {
+    const checks: string[] = [];
+    const check = createAgentHealthCheck({
+      loadAgents: async () => [pi],
+      remoteReadiness: async () => ({ runtime, ready: true }),
+      createAgent: effective => {
+        assert.equal(effective.runtime, runtime);
+        return { analyze: async () => { throw new Error('Unexpected prompt'); },
+          checkCredentials: async model => {
+            checks.push(model);
+            return { status: 'ready', provider: 'anthropic', checkedProvider: 'anthropic' };
+          } };
+      },
+    });
+    fs.rmSync(auth, { force: true });
+    const missing = await check(pi.id);
+    assert.match(missing?.error ?? '', /No login is stored/);
+    assert.deepEqual(missing?.credentials, {
+      status: 'not_ready', provider: 'anthropic', reason: 'credentials_not_configured',
+      providerStatuses: { anthropic: 'not_ready', 'openai-codex': 'not_ready' },
+    });
+    fs.writeFileSync(auth, JSON.stringify({
+      'openai-codex': { type: 'oauth', access: 'test-access', refresh: 'test-refresh', expires: Date.now() + 60_000, accountId: 'test-account' },
+    }));
+    const other = await check(pi.id);
+    assert.equal(other?.status, 'error');
+    assert.match(other?.error ?? '', /Credentials are available for another Pi provider/);
+    assert.deepEqual(other?.credentials, {
+      status: 'not_ready', provider: 'anthropic', reason: 'different_provider_configured',
+      providerStatuses: { anthropic: 'not_ready', 'openai-codex': 'ready' },
+    });
+    for (const [content, status] of [
+      ['', 'not_ready'],
+      ['{"anthropic":{}}', 'invalid'],
+      ['{"anthropic":', 'invalid'],
+    ]) {
+      fs.writeFileSync(auth, content);
+      assert.equal((await check(pi.id))?.credentials?.status, status);
+    }
+    fs.writeFileSync(auth, '{"anthropic":{"type":"oauth","access":"a","refresh":"r"}}');
+    const ready = await check(pi.id);
+    assert.equal(ready?.status, 'ready');
+    assert.deepEqual(ready?.credentials, {
+      status: 'ready', provider: 'anthropic',
+      providerStatuses: { anthropic: 'ready', 'openai-codex': 'not_ready' },
+    });
+    pi = { ...pi, envVars: { ANTHROPIC_API_KEY: 'configured-key' } };
+    fs.rmSync(auth);
+    assert.equal((await check(pi.id))?.status, 'ready');
+    pi = { ...pi, envVars: undefined };
+    assert.deepEqual(checks, []);
+    const refreshed = await check(pi.id, true);
+    assert.equal(refreshed?.status, 'ready');
+    assert.equal(refreshed?.credentials?.checkedProvider, 'anthropic');
+    assert.deepEqual(checks, [model]);
+  }
+});
+
+test('an unreadable login is not ready with its actionable reason, without a provider call', async () => {
+  const reason = "agy stores its login in the OS keyring on desktops, which ProPR containers can't read. Sign in once with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy`, or use ProPR's managed login.";
+  const antigravity: AgentConfig = { ...config, id: 'agy', type: 'antigravity', alias: 'antigravity', configPath: '~/.gemini', supportedModels: ['antigravity-gemini-3.8-flash'], defaultModel: 'antigravity-gemini-3.8-flash' };
+  let analyses = 0;
+  let problem: string | undefined = reason;
+  const check = createAgentHealthCheck({
+    loadAgents: async () => [antigravity],
+    createAgent: () => ({
+      credentialProblem: () => problem,
+      analyze: async () => { analyses++; return { success: true, response: 'OK' }; },
+    }),
+  });
+  assert.deepEqual(await check('agy'), { agentId: 'agy', model: 'antigravity-gemini-3.8-flash', status: 'error', errorCode: 'auth_required', error: reason });
+  assert.equal(analyses, 0);
+  problem = undefined;
+  assert.equal((await check('agy', true))?.status, 'ready');
+  assert.equal(analyses, 1);
+});
+
+test('an API-key Antigravity agent without an OAuth file token reaches the provider probe', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-agy-apikey-'));
+  const gemini = path.join(home, '.gemini');
+  fs.mkdirSync(path.join(gemini, 'antigravity-cli'), { recursive: true });
+  const previousConfigPath = process.env.ANTIGRAVITY_CONFIG_PATH;
+  delete process.env.ANTIGRAVITY_CONFIG_PATH;
+  try {
+    const base: AgentConfig = { ...config, id: 'agy', type: 'antigravity', alias: 'antigravity', configPath: gemini, supportedModels: ['antigravity-gemini-3.8-flash'], defaultModel: 'antigravity-gemini-3.8-flash' };
+    let analyses = 0;
+    const checkWith = (agentConfig: AgentConfig) => createAgentHealthCheck({
+      loadAgents: async () => [agentConfig],
+      createAgent: resolved => {
+        const real = new AntigravityAgent(resolved);
+        return { credentialProblem: () => real.credentialProblem(), analyze: async () => { analyses++; return { success: true, response: 'OK' }; } };
+      },
+    });
+    assert.equal((await checkWith(base)('agy'))?.errorCode, 'auth_required');
+    assert.equal(analyses, 0);
+    assert.equal((await checkWith({ ...base, envVars: { GEMINI_API_KEY: 'key' } })('agy', true))?.status, 'ready');
+    assert.equal(analyses, 1);
+  } finally {
+    if (previousConfigPath === undefined) delete process.env.ANTIGRAVITY_CONFIG_PATH;
+    else process.env.ANTIGRAVITY_CONFIG_PATH = previousConfigPath;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });

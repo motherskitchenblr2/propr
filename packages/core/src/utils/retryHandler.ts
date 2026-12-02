@@ -1,3 +1,4 @@
+import { GitHubRateLimitError } from '../auth/githubRateLimit.js';
 import logger from './logger.js';
 
 export interface RetryConfig {
@@ -11,6 +12,7 @@ export interface RetryConfig {
 
 export interface RetryOptions extends Partial<RetryConfig> {
     correlationId?: string;
+    shouldRetry?: (error: unknown) => boolean;
 }
 
 /**
@@ -124,7 +126,10 @@ function safeToString(record: Record<string, unknown>): string {
  * @param config - Retry configuration
  * @returns Delay in milliseconds
  */
-export function calculateDelay(attempt: number, config: RetryConfig): number {
+export function calculateDelay(
+    attempt: number,
+    config: RetryConfig | Pick<RetryConfig, 'baseDelay' | 'maxDelay' | 'exponentialBase' | 'jitter'>
+): number {
     const exponentialDelay = config.baseDelay * Math.pow(config.exponentialBase, attempt);
     let delay = Math.min(exponentialDelay, config.maxDelay);
 
@@ -145,7 +150,7 @@ export function calculateDelay(attempt: number, config: RetryConfig): number {
 export function isRetryableError(error: Error | unknown, config: RetryConfig): boolean {
     const err = (error ?? {}) as ErrorLike;
 
-    if (isQuotaExhaustionError(error)) {
+    if (error instanceof GitHubRateLimitError || isQuotaExhaustionError(error)) {
         return false;
     }
 
@@ -242,6 +247,10 @@ export async function withRetry<T>(
             return result;
 
         } catch (error) {
+            if (error instanceof GitHubRateLimitError) {
+                logger.debug({ correlationId, context, retryAt: error.retryAt }, 'GitHub request deferred by the installation budget');
+                throw error;
+            }
             lastError = error;
             const err = error as ErrorLike;
 
@@ -272,7 +281,7 @@ export async function withRetry<T>(
                 break;
             }
 
-            if (!isRetryableError(error, config)) {
+            if (!(options.shouldRetry?.(error) ?? isRetryableError(error, config))) {
                 logger.error({
                     correlationId,
                     context,

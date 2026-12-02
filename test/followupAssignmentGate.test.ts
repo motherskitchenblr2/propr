@@ -51,6 +51,7 @@ function assigneeReads(): number {
 // ========== Module mocks ==========
 
 let gateEnabled = false;
+let ignoreKeywords: string[] = [];
 const mockLoadFollowupRequiresAssignment = mock.fn(async () => gateEnabled);
 
 await mock.module('simple-git', { namedExports: { simpleGit: mock.fn(() => ({})), SimpleGit: class {} } });
@@ -116,7 +117,7 @@ await mock.module('../packages/core/src/config/configManager.js', {
     namedExports: {
         ...actualConfigManager,
         loadFollowupRequiresAssignment: mockLoadFollowupRequiresAssignment,
-        loadFollowupIgnoreKeywords: mock.fn(async () => []),
+        loadFollowupIgnoreKeywords: mock.fn(async () => ignoreKeywords),
         hasValidTriggerLabel: mock.fn(async (labels: Array<{ name: string } | string>) => (labels ?? []).some(l => (typeof l === 'string' ? l : l.name) === 'AI')),
     },
 });
@@ -133,7 +134,7 @@ await mock.module('../packages/core/src/utils/commentFilters.js', {
     namedExports: {
         filterCommentByAuthor: mockFilterCommentByAuthor,
         checkCommentTrigger: mockCheckCommentTrigger,
-        checkCommentIgnore: mock.fn(() => ({ shouldIgnore: false })),
+        checkCommentIgnore: actualCommentFilters.checkCommentIgnore,
     },
 });
 
@@ -171,6 +172,7 @@ await mock.module('../packages/core/src/webhook/mergeConflictDetector.js', {
 // ========== Modules under test ==========
 
 const { db, runMigrations, closeConnection } = await import('../packages/core/src/db/connection.js');
+const { loadSettingsFromConfig } = await import('../packages/core/src/daemon/configLoader.js');
 const { shutdownQueue, getIssueQueue } = await import('../packages/core/src/queue/taskQueue.js');
 const gate = await import('../packages/core/src/webhook/followupAssignmentGate.js');
 const { loadTaskAssignees } = await import('../packages/core/src/services/taskAssignmentService.js');
@@ -193,8 +195,10 @@ const { buildCiFailureFollowupMarker } = await import('../packages/core/src/webh
 // The polling module sees @propr/core through this mock, wired to the same
 // gate source so both intake paths are exercised against one fake GitHub.
 await mock.module('../src/jobs/ultrafixResumeClaim.js', { namedExports: { hasUltrafixResumeCandidate: async () => false } });
+const { skipAgentIntake } = await import('../packages/core/src/intake/agentIntakeReadiness.js');
 await mock.module('@propr/core', {
     namedExports: {
+        skipAgentIntake,
         parentScopeFromCommentJob,
         parentScopeFromIssueBody,
         logger: mockLogger,
@@ -204,6 +208,8 @@ await mock.module('@propr/core', {
         COMMENT_BATCH_DELAY_MS: 0,
         filterCommentByAuthor: mockFilterCommentByAuthor,
         checkCommentTrigger: mockCheckCommentTrigger,
+        checkCommentIgnore: actualCommentFilters.checkCommentIgnore,
+        loadFollowupIgnoreKeywords: async () => ignoreKeywords,
         extractLlmFromLabels: () => null,
         resolveModelAlias: (model: string) => model,
         hasValidTriggerLabel: async () => true,
@@ -289,6 +295,7 @@ const pullRequest = { repoOwner: OWNER, repoName: REPO, pullRequestNumber: PR };
 
 beforeEach(() => {
     gateEnabled = false;
+    ignoreKeywords = [];
     github.assignees.clear();
     github.failRead = false;
     github.failPost = false;
@@ -685,6 +692,14 @@ describe('pollForPullRequestComments with the assignment gate', () => {
         });
     }
 
+    test('a status comment with an ignore keyword is never queued; a genuine follow-up from the same account still is', async () => {
+        ignoreKeywords = ['deployment closed**'];
+        const status = { id: 1, body: `**PR ${PR} deployment closed**`, user: ALICE, created_at: '2026-10-09T10:00:00Z' };
+        const followUp = { id: 2, body: 'please also fix the lint errors', user: ALICE, created_at: '2026-10-09T10:01:00Z' };
+        assert.deepEqual(await poll(createMockRedis(), [status]), []);
+        assert.deepEqual(await poll(createMockRedis(), [status, followUp]), [2]);
+    });
+
     test('gate off: queues every comment and adds no assignee read', async () => {
         github.assignees.set(PR, [ALICE]);
         assert.deepEqual(await poll(createMockRedis()), [1, 2, 3]);
@@ -886,20 +901,21 @@ describe('pollForPullRequestComments with the assignment gate', () => {
     describe('with ProPR\'s bot whitelisted and the real author filter', () => {
         const BOT: GitHubUser = { id: 999, login: BOT_LOGIN };
         const ciFollowup = `${buildCiFailureFollowupMarker('b'.repeat(64))}\nCI failed, please fix.`;
-        let savedWhitelist: string | undefined;
+        before(async () => {
+            await actualConfigManager.saveSettings({ github_user_whitelist: ['alice', 'bob', BOT_LOGIN] });
+            await loadSettingsFromConfig();
+        });
 
         beforeEach(() => {
-            savedWhitelist = process.env.GITHUB_USER_WHITELIST;
-            process.env.GITHUB_USER_WHITELIST = `alice,bob,${BOT_LOGIN}`;
             useRealAuthorFilter = true;
             gateEnabled = true;
             github.assignees.set(PR, [ALICE]);
         });
 
-        after(() => {
+        after(async () => {
             useRealAuthorFilter = false;
-            if (savedWhitelist === undefined) delete process.env.GITHUB_USER_WHITELIST;
-            else process.env.GITHUB_USER_WHITELIST = savedWhitelist;
+            await actualConfigManager.saveSettings({ github_user_whitelist: [] });
+            await loadSettingsFromConfig();
         });
 
         for (const [name, body] of [['CI-failure follow-up', ciFollowup], ['/ultrafix', '/ultrafix']]) {

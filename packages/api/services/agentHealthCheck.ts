@@ -1,18 +1,20 @@
-import type { Agent, AgentConfig } from '@propr/core';
-import { effectiveAgentBaseImage, redactSecrets } from '@propr/core';
+import type { Agent, AgentConfig, AgentCredentialCheckResult, RemoteRuntimeReadiness } from '@propr/core';
+import { checkStoredPiCredentials, effectiveAgentBaseImage, redactSecrets } from '@propr/core';
 import { AGENT_MODELS } from '@propr/shared';
 
 // Prefer inexpensive, quick models already offered by this configuration.
 // Codex login accounts may not offer API-only nano models, so prefer Luna.
-const PROBE_MODELS: Record<AgentConfig['type'], string[]> = {
+const PROBE_MODELS: Record<Exclude<AgentConfig['type'], 'pi'>, string[]> = {
   claude: ['claude-haiku-5-5', 'claude-haiku-4-5-20251001', ...AGENT_MODELS.claude.map(model => model.id).filter(id => id.includes('sonnet'))],
   codex: ['gpt-6-luna', 'gpt-5.6-luna', 'gpt-5.3-codex-spark', 'gpt-5.4-mini', 'gpt-5.4-nano', 'gpt-5-nano', 'gpt-5-mini', 'gpt-6.1-sol', 'gpt-6-sol', 'gpt-5.6-sol'],
-  antigravity: AGENT_MODELS.antigravity.map(model => model.id).filter(id => id.includes('flash')),
+  antigravity: ['antigravity-gemini-4-hydrogen', 'antigravity-gemini-4-argon', 'antigravity-gemini-4-neon', 'antigravity-gemini-4-carbon', ...AGENT_MODELS.antigravity.map(model => model.id).filter(id => id.includes('flash'))],
   opencode: ['opencode-deepseek-v4.1-flash-free', 'opencode-nemotron-3.5-lightning-free', 'opencode-big-pickle', ...AGENT_MODELS.opencode.map(model => model.id)],
   vibe: ['mistral-medium-3.5'],
 };
 
 export function agentHealthModel(config: AgentConfig): string | undefined {
+  // Pi checks credentials for one provider without invoking a model.
+  if (config.type === 'pi') return config.defaultModel || config.supportedModels[0];
   return PROBE_MODELS[config.type].find(model => config.supportedModels.includes(model))
     ?? (config.defaultModel && config.supportedModels.includes(config.defaultModel) ? config.defaultModel : undefined)
     ?? config.supportedModels[0];
@@ -23,28 +25,129 @@ export interface AgentHealthResult {
   status: 'ready' | 'error' | 'disabled' | 'preparing';
   model?: string;
   error?: string;
-  errorCode?: 'auth_required' | 'rate_limit' | 'unknown' | 'preparation_failed';
+  errorCode?: 'auth_required' | 'rate_limit' | 'unknown' | 'preparation_failed' | 'runtime_unavailable';
+  /** The remote runtime the agent runs on (`sprites`, `fly-machines`); absent for Docker. */
+  runtime?: string;
+  /** What a remote run would use, e.g. "Sprites, claude CLI 2.1.330". */
+  detail?: string;
+  /**
+   * Pi's provider credential status from its store or CLI check,
+   * kept typed so callers can tell a missing
+   * login (`not_ready`) from an unusable one (`invalid`) without parsing
+   * `error`. Absent for agents checked with a prompt.
+   */
+  credentials?: AgentHealthCredentials;
 }
+
+export interface AgentHealthCredentials {
+  status: AgentCredentialCheckResult['status'];
+  provider?: string;
+  checkedProvider?: string;
+  /** Provider-reported reason code, e.g. `credentials_not_configured`. */
+  reason?: string;
+  providerStatuses?: AgentCredentialCheckResult['providerStatuses'];
+}
+
+function healthCredentials(credentials: AgentCredentialCheckResult): AgentHealthCredentials {
+  return {
+    status: credentials.status,
+    ...(credentials.provider ? { provider: credentials.provider } : {}),
+    ...(credentials.checkedProvider ? { checkedProvider: credentials.checkedProvider } : {}),
+    ...(credentials.reason ? { reason: credentials.reason } : {}),
+    ...(credentials.providerStatuses ? { providerStatuses: credentials.providerStatuses } : {}),
+  };
+}
+
+/** How long a remote runtime readiness answer is reused by non-fresh checks. */
+const REMOTE_READINESS_TTL_MS = 30_000;
 
 function healthErrorCode(error: unknown): NonNullable<AgentHealthResult['errorCode']> {
   const details = error as { code?: unknown; status?: unknown; statusCode?: unknown; message?: unknown } | undefined;
-  const text = [details?.code, details?.status, details?.statusCode, details?.message, error].join(' ');
+  const rawText = [details?.code, details?.status, details?.statusCode, details?.message, error].join(' ');
+  // Strip benign container startup diagnostics that contain the word "authentication".
+  const text = rawText.replace(/antigravity authentication-related configuration found/gi, '');
   // Quota failures can also suggest signing in; rate limits take precedence.
   if (/\b429\b|rate[\s_-]*limit|resource[\s_-]*exhausted|too many requests|quota|usage limit/i.test(text)) return 'rate_limit';
+  if (/invalid model selection|is not recognized as a known model/i.test(text)) return 'unknown';
   if (/\b401\b|unauthenticated|unauthorized|authentication|not logged in|log[ -]?in|sign[ -]?in|session.{0,30}expired|expired.{0,30}(?:session|token|credentials)/i.test(text)) return 'auth_required';
   return 'unknown';
 }
 
+function credentialCheckResult(agentId: string, model: string, credentials: AgentCredentialCheckResult): AgentHealthResult {
+  if (credentials.status === 'ready') return { agentId, model, status: 'ready', credentials: healthCredentials(credentials) };
+  return {
+    agentId, model, status: 'error', credentials: healthCredentials(credentials),
+    errorCode: credentials.reason === 'provider_not_found' ? 'unknown' : 'auth_required',
+    error: redactSecrets(credentials.message || `Credentials are ${credentials.status === 'invalid' ? 'invalid' : 'not configured'}.`).slice(0, 2000),
+  };
+}
+
 export function createAgentHealthCheck(dependencies: {
   loadAgents: () => Promise<AgentConfig[]>;
-  createAgent: (config: AgentConfig) => Pick<Agent, 'analyze'>;
+  createAgent: (config: AgentConfig) => Pick<Agent, 'analyze' | 'checkCredentials' | 'credentialProblem'>;
   imageExists?: (image: string) => Promise<boolean>;
   prepareImage?: (image: string) => Promise<void>;
 
   // Saved configs name the base bundle tag; probes must run on the image the
   // registry resolved, so a missing image is reported instead of pulled.
   resolveExecutionImage?: (config: AgentConfig) => Promise<{ image?: string; error?: string }>;
+
+  // Agents on Sprites or Fly Machines: report the runtime's readiness and never touch a local
+  // Docker image. Undefined for Docker agents, which keep the image checks and the model probe.
+  remoteReadiness?: (config: AgentConfig) => Promise<RemoteRuntimeReadiness | undefined>;
+  /** Why the agent's credential store cannot authenticate a remote run, or undefined when it has credentials. */
+  remoteCredentialProblem?: (config: AgentConfig) => Promise<string | undefined> | string | undefined;
+  now?: () => number;
 }) {
+  const now = dependencies.now ?? Date.now;
+  const remoteAnswers = new Map<string, { at: number; value: RemoteRuntimeReadiness | undefined }>();
+
+  async function remoteReadiness(config: AgentConfig, fresh: boolean): Promise<RemoteRuntimeReadiness | undefined> {
+    if (!dependencies.remoteReadiness) return undefined;
+    const key = JSON.stringify(config);
+    const cached = remoteAnswers.get(key);
+    if (!fresh && cached && now() - cached.at < REMOTE_READINESS_TTL_MS) return cached.value;
+    const value = await dependencies.remoteReadiness(config);
+    remoteAnswers.set(key, { at: now(), value });
+    return value;
+  }
+
+  /** The health of an agent on a remote runtime, or undefined for a Docker agent. */
+  async function remoteCheck(config: AgentConfig, fresh: boolean): Promise<AgentHealthResult | undefined> {
+    let readiness: RemoteRuntimeReadiness | undefined;
+    try {
+      readiness = await remoteReadiness(config, fresh);
+    } catch (error) {
+      return { agentId: config.id, status: 'error', errorCode: 'runtime_unavailable',
+        error: redactSecrets(error instanceof Error ? error.message : 'Could not check the agent runtime.').slice(0, 2000) };
+    }
+    return readiness && await remoteResult(config, readiness, fresh);
+  }
+
+  async function remoteResult(config: AgentConfig, readiness: RemoteRuntimeReadiness, fresh: boolean): Promise<AgentHealthResult> {
+    const base = { agentId: config.id, runtime: readiness.runtime };
+    if (!readiness.ready) {
+      return { ...base, status: 'error', errorCode: 'runtime_unavailable', error: redactSecrets(readiness.error || 'The agent runtime is unavailable.').slice(0, 2000) };
+    }
+    const detail = readiness.detail ? { detail: readiness.detail } : {};
+    const model = agentHealthModel(config);
+    if (config.type === 'pi') {
+      if (!model) return { ...base, ...detail, status: 'error', errorCode: 'unknown', error: 'No models configured. Edit this agent to add a model.' };
+      try {
+        const credentials = fresh
+          ? await dependencies.createAgent({ ...config, runtime: readiness.runtime }).checkCredentials!(model)
+          : checkStoredPiCredentials(config, model);
+        return { ...base, ...detail, ...credentialCheckResult(config.id, model, credentials) };
+      } catch (error) {
+        return { ...base, ...detail, model, status: 'error', errorCode: healthErrorCode(error),
+          error: redactSecrets(error instanceof Error ? error.message : 'Agent check failed.').slice(0, 2000) };
+      }
+    }
+    const credentialProblem = await dependencies.remoteCredentialProblem?.(config);
+    if (credentialProblem) return { ...base, ...detail, status: 'error', errorCode: 'auth_required', error: credentialProblem };
+    return { ...base, ...detail, status: 'ready', ...(model ? { model } : {}) };
+  }
+
   // Share worker requests across providers using the same exact image.
   const preparations = new Map<string, { failed: boolean; pending: boolean }>();
   const inFlight = new Map<string, Promise<AgentHealthResult>>();
@@ -64,12 +167,22 @@ export function createAgentHealthCheck(dependencies: {
     }
   }
 
-  return async function check(agentId: string, fresh = false): Promise<AgentHealthResult | undefined> {
+  async function currentRemoteResult(config: AgentConfig, fresh: boolean, result: AgentHealthResult) {
+    if (config.type === 'pi' && fresh) {
+      const current = (await loadEffectiveAgents()).find(agent => agent.id === config.id);
+      if (JSON.stringify(current) !== JSON.stringify(config)) return check(config.id);
+    }
+    return result;
+  }
+
+  async function check(agentId: string, fresh = false): Promise<AgentHealthResult | undefined> {
     const agents = await loadEffectiveAgents();
     pruneUnusedPreparations(agents);
     const config = agents.find(agent => agent.id === agentId);
     if (!config) return undefined;
     if (!config.enabled) return { agentId, status: 'disabled' };
+    const remote = await remoteCheck(config, fresh);
+    if (remote) return currentRemoteResult(config, fresh, remote);
     const key = JSON.stringify(config);
     let preparationResult: AgentHealthResult | undefined;
     if (dependencies.imageExists && dependencies.prepareImage) {
@@ -130,7 +243,17 @@ export function createAgentHealthCheck(dependencies: {
         if (!resolved.image || (dependencies.resolveExecutionImage && dependencies.imageExists && !await dependencies.imageExists(resolved.image))) {
           return preparationResult ?? { agentId, model, status: 'error', errorCode: 'unknown', error: redactSecrets(resolved.error || 'Agent image is unavailable.').slice(0, 2000) };
         }
-        const result = await dependencies.createAgent({ ...config, dockerImage: resolved.image }).analyze('Reply with only OK. Do not use tools.', {
+        const agent = dependencies.createAgent({ ...config, dockerImage: resolved.image });
+        // A login the container cannot read fails every run: name the fix
+        // from a local file check instead of spending a provider call.
+        const credentialProblem = agent.credentialProblem?.();
+        if (credentialProblem) return { agentId, model, status: 'error', errorCode: 'auth_required', error: redactSecrets(credentialProblem).slice(0, 2000) };
+        if (agent.checkCredentials) {
+          // A credential check (Pi: `pi auth check --no-refresh`) answers
+          // without spending tokens or refreshing a login.
+          return credentialCheckResult(agentId, model, await agent.checkCredentials(model));
+        }
+        const result = await agent.analyze('Reply with only OK. Do not use tools.', {
           model,
           timeoutMs: 30_000,
           executionType: 'agent-health-check',
@@ -152,5 +275,7 @@ export function createAgentHealthCheck(dependencies: {
     const result = await promise;
     const current = (await loadEffectiveAgents()).find(agent => agent.id === agentId);
     return JSON.stringify(current) === key ? result : check(agentId);
-  };
+  }
+
+  return check;
 }

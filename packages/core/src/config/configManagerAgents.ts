@@ -6,7 +6,7 @@ import {
     type ReasoningLevel
 } from '@propr/shared';
 import logger from '../utils/logger.js';
-import { getConfig, saveConfig } from './configStore.js';
+import { getConfig, getConfigStrict, saveConfig, type ConfigReadOptions } from './configStore.js';
 import { computeContentHash, generateAgentBundleImageTag, getAgentCliVersionMatrix } from '../agents/version/versionService.js';
 import { effectiveAgentBaseImage } from '../agents/managedAgentPin.js';
 import { migrateAgentConfig } from './configManagerAgentMigrations.js';
@@ -43,6 +43,8 @@ export interface AgentConfig {
     cliVersionType?: CliVersionType;
     cliVersion?: string;
     cliVersionResolved?: string;
+    /** Agent runtime the runs use (`docker`, `sprites`); unset follows PROPR_AGENT_RUNTIME. */
+    runtime?: string;
 }
 
 /**
@@ -59,8 +61,8 @@ export function getDefaultConfigPath(agentType: AgentConfig['type']): string {
  * Loads agent configurations from the database.
  * Returns an empty array if no agents are configured.
  */
-export async function loadAgents(): Promise<AgentConfig[]> {
-    const agents = await getConfig<AgentConfig[]>('agents', []);
+export async function loadAgents(options?: ConfigReadOptions): Promise<AgentConfig[]> {
+    const agents = await getConfig<AgentConfig[]>('agents', [], options);
     logger.info({ agentCount: agents.length }, 'Successfully loaded agents configuration');
     return agents;
 }
@@ -95,7 +97,7 @@ export async function saveAgents(agents: AgentConfig[]): Promise<boolean> {
 
 export async function migrateAgentConfigs(): Promise<boolean> {
     try {
-        const agents = await getConfig<AgentConfig[]>('agents', []);
+        const agents = await getConfigStrict<AgentConfig[]>('agents', []);
         let migrated = false;
 
         for (const agent of agents) {
@@ -144,23 +146,6 @@ export interface AgentTankSettings {
 export const DEFAULT_AGENT_TANK_URL = 'http://0.0.0.0:3456';
 
 /**
- * Environment fallback for headless/automated deployments that configure the
- * stack entirely through `.env` and never open the Settings UI. Database
- * settings still win; this only fills in a missing record.
- */
-function environmentModeFallback(): AgentTankMode | undefined {
-    const raw = process.env.AGENT_TANK_MODE?.trim();
-    if (!raw) return undefined;
-    const normalized = normalizeAgentTankMode(raw);
-    // normalizeAgentTankMode is total, so an unrecognized value silently becomes
-    // 'disabled'. Log it instead of pretending the operator asked for that.
-    if (normalized === 'disabled' && raw !== 'disabled') {
-        logger.warn({ AGENT_TANK_MODE: raw }, 'Unrecognized AGENT_TANK_MODE; treating Agent Tank as disabled');
-    }
-    return normalized;
-}
-
-/**
  * Accepts both the current `{ mode, url }` shape and the legacy
  * `{ enabled, url }` shape written before bundled mode existed.
  */
@@ -169,23 +154,23 @@ export function normalizeAgentTankSettings(raw: unknown): AgentTankSettings {
     const mode = 'mode' in record
         ? normalizeAgentTankMode(record.mode)
         // No `mode` key at all means this record predates the feature (or is
-        // empty). Derive from the legacy boolean, then from the environment.
+        // empty). Derive from the legacy boolean when present.
         : ('enabled' in record
             ? agentTankModeFromLegacyEnabled(record.enabled)
-            : environmentModeFallback() ?? 'disabled');
+            : 'disabled');
     const url = typeof record.url === 'string' && record.url.trim()
         ? record.url.trim()
-        : (process.env.AGENT_TANK_URL?.trim() || DEFAULT_AGENT_TANK_URL);
+        : DEFAULT_AGENT_TANK_URL;
     return { mode, enabled: mode !== 'disabled', url };
 }
 
 /**
  * Loads Agent Tank settings from the database.
  */
-export async function loadAgentTankSettings(): Promise<AgentTankSettings> {
+export async function loadAgentTankSettings(options?: ConfigReadOptions): Promise<AgentTankSettings> {
     // Read as `unknown`: the persisted value may be the legacy shape, and the
     // normalizer is what guarantees callers only ever see the current one.
-    const raw = await getConfig<unknown>('agent_tank', {});
+    const raw = await getConfig<unknown>('agent_tank', {}, options);
     const settings = normalizeAgentTankSettings(raw);
     logger.info({ agentTank: { mode: settings.mode } }, 'Successfully loaded Agent Tank settings');
     return settings;

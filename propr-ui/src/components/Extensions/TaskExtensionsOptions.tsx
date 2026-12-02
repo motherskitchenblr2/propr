@@ -1,3 +1,5 @@
+import { runtimeLabel } from '@propr/shared';
+import { RuntimeCapabilityNote } from '../AgentExecutionRuntime';
 import { Puzzle } from 'lucide-react';
 import type { TaskExtensionsPreview } from '../../api/taskSubmissions';
 
@@ -9,8 +11,33 @@ interface Props {
   onDisableExtensionsChange: (value: boolean) => void;
 }
 
-/** Read-only list of the items that apply, the write opt-in and the "Run without extensions" switch. */
-export function TaskExtensionsOptions({ preview, allowWrite, onAllowWriteChange, disableExtensions, onDisableExtensionsChange }: Props) {
+/**
+ * Read-only list of the items that apply, the write opt-in and the "Run without
+ * extensions" switch. For an agent whose runtime cannot receive extensions, a
+ * short note names the agent instead.
+ */
+export function TaskNetworkCapabilityNote({ hints }: { hints?: TaskExtensionsPreview['runtimeHints'] }) {
+  if (!hints?.restrictedNetwork) return null;
+  return <RuntimeCapabilityNote>
+    {hints.restrictedNetwork === 'refused'
+      ? `${runtimeLabel(hints.runtime)} refuses runs in this repository’s effective restricted network mode.`
+      : `${runtimeLabel(hints.runtime)} uses a DNS allowlist for this repository’s effective restricted network mode.`}
+  </RuntimeCapabilityNote>;
+}
+
+export function TaskExtensionsOptions(props: Props) {
+  const hints = props.preview?.runtimeHints;
+  return <>
+    {!!hints?.droppedExtensions?.length && <RuntimeCapabilityNote className="sm:col-span-2">
+      {runtimeLabel(hints.runtime)} cannot apply these extensions. This run will omit {hints.droppedExtensions.join(', ')}.
+      {!!hints.droppedCatalogStdio?.length && <> Preinstalled stdio servers need Docker.</>}
+    </RuntimeCapabilityNote>}
+    <ApplicableExtensions {...props} />
+  </>;
+}
+
+function ApplicableExtensions({ preview, allowWrite, onAllowWriteChange, disableExtensions, onDisableExtensionsChange }: Props) {
+  if (preview && !preview.qualified && preview.unsupported) return <TaskExtensionsUnavailable agent={preview.unsupported.agentAlias} />;
   if (!preview?.qualified || (!preview.servers.length && !preview.skills.length)) return null;
   const readServers = preview.servers.filter(server => server.capability === 'read');
   const writeServers = preview.servers.filter(server => server.capability === 'write');
@@ -33,4 +60,10 @@ export function TaskExtensionsOptions({ preview, allowWrite, onAllowWriteChange,
       </label>}
     </div>
   </section>;
+}
+
+function TaskExtensionsUnavailable({ agent }: { agent: string }) {
+  return <p role="note" aria-label="Extensions" data-testid="task-extensions-unavailable" className="flex min-w-0 items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600 [overflow-wrap:anywhere] sm:col-span-2">
+    <Puzzle aria-hidden="true" size={15} className="shrink-0" />Extensions aren’t available for {agent}.
+  </p>;
 }

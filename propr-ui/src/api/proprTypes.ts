@@ -1,4 +1,5 @@
-import type { GitHubAttachmentCapacity, GitHubAttachmentPlanOverride } from '@propr/shared';
+import type { SpritePoolStatus } from '@propr/shared';
+import type { ConnectInlinePreviewPolicy, GitHubAttachmentCapacity, GitHubAttachmentPlanOverride } from '@propr/shared';
 import type { AuthenticatedInstanceUser, ReasoningLevel } from '@propr/shared';
 
 export type CurrentUser = AuthenticatedInstanceUser;
@@ -15,16 +16,25 @@ export type {
 
 export interface SystemAgentStatus {
   id: string;
-  type: 'claude' | 'codex' | 'antigravity' | 'vibe' | string;
+  type: 'claude' | 'codex' | 'antigravity' | 'vibe' | 'pi' | string;
   alias: string;
   status: string;
 }
 
+export interface GitHubRateBudget {
+  resource: 'core' | 'graphql';
+  remaining: number;
+  limit: number;
+  resetAt: number;
+}
+
 export interface SystemStatus {
+  spritePool?: SpritePoolStatus;
   daemon: string;
   workers: { id: number; status: string }[];
   redis: string;
   githubAuth: string;
+  githubRateBudgets?: GitHubRateBudget[];
   claudeAuth: string;
   indexing: string;
   // Human-readable name of the configured GitHub event intake path
@@ -44,6 +54,7 @@ export interface ConnectAccountStatus {
   plan: 'community' | 'plus';
   hasPlusAccess: boolean;
   activeSeats: number;
+  activeInstances?: number;
   allowedSeats: number;
   seatsRemaining: number;
   billingCycleResetAt: string;
@@ -57,6 +68,7 @@ export interface SystemWarning {
 }
 
 export interface StatusResponse {
+  spritePool?: SpritePoolStatus;
   version?: string;
   apiCompatibility?: string;
   uiCompatibility?: string;
@@ -64,6 +76,7 @@ export interface StatusResponse {
   workerCount?: number;
   redis: string;
   githubAuth: string;
+  githubRateBudgets?: GitHubRateBudget[];
   claudeAuth: string;
   indexing?: string;
   // Raw intake mode/status from the backend. Optional so responses from older
@@ -144,6 +157,7 @@ export interface MonitoredRepo {
   /** Generated media to embed in PRs when a change has a visible result. */
   visualPreview?: {
     githubAttachmentPlan?: GitHubAttachmentPlanOverride;
+    connectInlinePreview?: ConnectInlinePreviewPolicy;
     githubAttachmentCapacity?: GitHubAttachmentCapacity;
     enabled: boolean;
     types: Array<'image' | 'video'>;
@@ -193,10 +207,11 @@ export interface DeleteTaskResponse {
 
 export interface AgentConfig {
   id: string;
-  type: 'claude' | 'codex' | 'antigravity' | 'opencode' | 'vibe';
+  type: 'claude' | 'codex' | 'antigravity' | 'opencode' | 'vibe' | 'pi';
   alias: string;
   enabled: boolean;
   dockerImage: string;
+  runtime?: string;
   configPath: string;
   supportedModels: string[];
   defaultModel?: string;

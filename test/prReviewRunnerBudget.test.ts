@@ -39,7 +39,7 @@ await mock.module('../src/jobs/reviewFindingNumberAllocator.js', {
     namedExports: {
         buildReviewCommentWithReservedRecordRanges: mock.fn(async (_assignment: unknown, _result: unknown, _url: unknown, options: Record<string, unknown>) => {
             renderCalls.push(options);
-            return { reviewCommentBody: 'review body', findingCount: 0, suggestionCount: 0 };
+            return { reviewCommentBody: 'Reviewed [source](/home/node/workspace/src/main.ts#L7).', findingCount: 0, suggestionCount: 0 };
         }),
     },
 });
@@ -125,6 +125,23 @@ describe('runSingleReview budgeting', () => {
         for (const entry of logs) assert.ok(!JSON.stringify(entry).includes(MARKER), 'prompt text must stay out of logs');
     });
 
+    test('posts file citations in the review at the reviewed head in its fork', async () => {
+        const head = 'f'.repeat(40);
+        let postedBody = '';
+        const ctx = {
+            ...createContext({ codex: { type: 'codex' } }, new Map(), []),
+            reviewedHead: head,
+            reviewedRepository: { repoOwner: 'contributor', repoName: 'fork' },
+            octokit: { request: async (_route: string, { body }: { body: string }) => {
+                postedBody = body;
+                return { data: { id: 1, html_url: 'https://example.test/comment' } };
+            } },
+        };
+        const result = await runSingleReview({ agentAlias: 'codex', model: 'gpt-6-astra', label: 'Astra' }, ctx as never);
+        assert.equal(postedBody, `Reviewed [source](https://github.com/contributor/fork/blob/${head}/src/main.ts#L7).`);
+        assert.equal(result.commentBody, postedBody);
+    });
+
     test('applies a retained legacy cap to a large reviewer', async () => {
         const prompts = new Map<string, string>();
         const logs: Array<Record<string, unknown>> = [];
@@ -139,5 +156,19 @@ describe('runSingleReview budgeting', () => {
         assert.equal(budgetLog.trimReason, 'legacy token cap');
         assert.ok((budgetLog.estimatedTokens as number) <= 60000);
         assert.ok((renderCalls[0].budgetOmittedFiles as string[]).length > 0);
+    });
+
+    test('logs why an unpublishable review was rejected, with the task ID', async () => {
+        const logs: Array<Record<string, unknown>> = [];
+        const ctx = createContext({ claude: { type: 'claude' } }, new Map(), logs);
+
+        await runSingleReview({ agentAlias: 'claude', model: 'claude-opus-5-5', label: 'Opus' }, ctx as never);
+
+        const rejectionLog = logs.find(entry => 'reviewRejection' in entry);
+        assert.ok(rejectionLog, 'the rejection is logged');
+        assert.equal(rejectionLog.taskId, 'task-1');
+        assert.equal(rejectionLog.pullRequestNumber, 7);
+        assert.deepEqual(Object.keys(rejectionLog.reviewRejection as object).sort(), ['rule', 'section']);
+        assert.equal((rejectionLog.reviewRejection as { section: string }).section, 'review');
     });
 });

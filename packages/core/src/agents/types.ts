@@ -1,6 +1,7 @@
 import { IssueRef, IssueDetails } from '../claude/prompts/promptGenerator.js';
 import type { CliVersionType } from '../config/configManager.js';
 import type { UsageTrackingMetrics } from './impl/utils/usageTrackingWrapper.js';
+import type { AgentRunComputeUsage } from './runtime/computeUsage.js';
 import type { AgentType as SharedAgentType, ReasoningLevel } from '@propr/shared';
 import type { RepositoryValidationResult } from '../workflow/repositoryValidationResult.js';
 
@@ -19,6 +20,8 @@ export interface AgentConfig {
     // Docker configuration
     dockerImage: string;    // e.g., 'propr/agent:latest'
     configPath: string;     // Host path or '~' path resolved before Docker bind use
+    /** Agent runtime the runs use (`docker` by default, or PROPR_AGENT_RUNTIME). */
+    runtime?: string;
 
     // Model configuration
     supportedModels: string[]; // List of models this agent supports
@@ -52,6 +55,7 @@ export interface AgentToolPolicyMcpServer {
 /**
  * Per-run tool restrictions enforced with the runtime's native CLI switches
  * (Claude, Codex); other runtimes apply the web restriction through the prompt only.
+ * MCP servers are rendered by each runtime's builder in `./mcpLaunch`.
  */
 export interface AgentToolPolicy {
     /** Profiles replace inherited MCP catalogs rather than merging ambient endpoints. */
@@ -65,6 +69,12 @@ export interface AgentToolPolicy {
     dockerNetwork?: string;
     /** Internal operator-resolved stdio descriptors; never customer API input. */
     localMcpServers?: { name: string; bridgeConfig: string; env: Record<string, string> }[];
+    /**
+     * Skill bundles staged read-only at `/opt/propr/extensions/<id>`, set for
+     * runtimes whose capability map entry has native skills (Antigravity, OpenCode, Vibe, Pi),
+     * which also register them through their own skill mechanism.
+     */
+    skills?: { id: string; name: string }[];
 }
 
 export interface AgentExtensionRequest {
@@ -104,6 +114,11 @@ export interface AgentTaskOptions {
      * Omitted for the existing one-shot task behavior.
      */
     executionMode?: 'task' | 'goal';
+    /**
+     * The goal this run belongs to, in goal mode. Providers whose session store
+     * is disposable per run (Pi) keep the goal's sessions under this identity.
+     */
+    goalId?: string;
     /** Exact provider session identity to resume in goal mode. */
     resumeSessionId?: string;
     /** Provider conversation identity when it differs from the session ID. */
@@ -280,6 +295,8 @@ export interface AnalysisResult {
     success: boolean;
     /** Optional token usage metrics */
     tokenUsage?: TokenUsage;
+    /** Actual cost in USD reported by the agent's provider, when reported. */
+    providerCostUsd?: number;
     /** Optional session ID */
     sessionId?: string;
     /** Effective reasoning level passed to the agent runtime, when configured. */
@@ -344,6 +361,12 @@ export interface AgentExecutionResult {
     summary?: string;       // Extracted summary of work
     modifiedFiles: string[];
     cost?: number;          // Estimated cost in USD
+    /**
+     * Actual cost in USD reported by the agent's provider. Unlike `cost` it is
+     * absent when none was reported, and a reported 0 is kept: metrics prefer it
+     * to a pricing-catalog estimate.
+     */
+    providerCostUsd?: number;
 
     // Metadata
     modelUsed: string;
@@ -366,6 +389,12 @@ export interface AgentExecutionResult {
 
     // Agent Tank subscription usage metrics (for tracking session/weekly usage)
     usageMetrics?: UsageTrackingMetrics;
+
+    /** What the agent's sandbox consumed (wall time, CPU, memory, compute cost), reported by its runtime. */
+    computeUsage?: AgentRunComputeUsage;
+
+    /** Markdown note for the run's issue or pull request comment: auto-applied library items the agent runtime could not apply. */
+    extensionNotice?: string;
 
     // Additional fields for compatibility with existing ClaudeCodeResponse
     rawOutput?: string;
@@ -418,6 +447,42 @@ export interface Agent {
      * Verifies the agent is ready (e.g. docker image exists).
      */
     healthCheck(): Promise<boolean>;
+
+    /**
+     * Actionable reason the configured credentials cannot work in the agent
+     * container, from a cheap local check (no provider call). `undefined`
+     * when no problem is visible.
+     */
+    credentialProblem?(): string | undefined;
+
+    /**
+     * Checks the provider credentials a model would use without running a
+     * prompt or refreshing tokens. Agents whose CLI has no such check omit it,
+     * and health checks fall back to a short analysis.
+     */
+    checkCredentials?(model: string): Promise<AgentCredentialCheckResult>;
+    /**
+     * Lists the models the agent's own credentials can use (Pi:
+     * `pi --list-models`), read-only. Absent for runtimes without discovery.
+     */
+    discoverModels?(): Promise<import('@propr/shared').PiDiscoveredModel[]>;
+}
+
+/** Outcome of Agent.checkCredentials. */
+export interface AgentCredentialCheckResult {
+    /** ready: usable; not_ready: none configured; invalid: present but unusable. */
+    status: 'ready' | 'not_ready' | 'invalid';
+    provider?: string;
+    /** Provider whose status came from a Pi runtime probe. */
+    checkedProvider?: string;
+    /** Provider-reported reason code, e.g. `credentials_not_configured`. */
+    reason?: string;
+    /** How the provider is authenticated when ready, e.g. `oauth` or `api_key`. */
+    authType?: string;
+    /** Human-readable explanation for not_ready and invalid. */
+    message?: string;
+    /** Pi credential readiness by provider, with no credential values. */
+    providerStatuses?: Record<string, AgentCredentialCheckResult['status']>;
 }
 
 // Re-export types that are commonly needed with agent types
@@ -437,5 +502,6 @@ export const CONTAINER_CONFIG_PATHS: Record<AgentType, string> = {
     codex: '/home/node/.codex',
     antigravity: '/home/node/.gemini',
     opencode: '/home/node/.config/opencode',
-    vibe: '/home/node/.vibe'
+    vibe: '/home/node/.vibe',
+    pi: '/home/node/.pi/agent'
 };

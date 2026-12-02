@@ -1,3 +1,4 @@
+import { GitHubRateLimitError, withGitHubCaller } from '../auth/githubRateLimit.js';
 /* eslint-disable max-lines */
 import { Redis, RedisOptions } from 'ioredis';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
@@ -183,11 +184,11 @@ export async function getCurrentPRHead(owner: string, repoName: string, prNumber
     try {
         const octokit = await getAuthenticatedOctokit();
 
-        const prResponse = await octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
+        const prResponse = await withGitHubCaller('pr_head', () => octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
             owner,
             repo: repoName,
             pull_number: prNumber
-        });
+        }));
 
         return prResponse.data.head.sha;
     } catch (error) {
@@ -666,14 +667,14 @@ const ULTRAFIX_DEFERRED_KEY_PREFIX = 'ultrafix:deferred';
 const ULTRAFIX_AUTOMATIC_WORK_EPOCH_KEY_PREFIX = 'ultrafix:automatic-work-epoch';
 let ultrafixStateRedis: Redis | null = null;
 
-export function buildRedisRuntimeConfig(): { url?: string; options: RedisOptions } {
+export function buildRedisRuntimeConfig(env: NodeJS.ProcessEnv = process.env): { url?: string; options: RedisOptions } {
     const options: RedisOptions = {
         maxRetriesPerRequest: null,
         enableReadyCheck: false
     };
 
-    if (process.env.REDIS_URL) {
-        const parsedUrl = new URL(process.env.REDIS_URL);
+    if (env.REDIS_URL) {
+        const parsedUrl = new URL(env.REDIS_URL);
         options.host = parsedUrl.hostname;
         options.port = parsedUrl.port ? parseInt(parsedUrl.port, 10) : (parsedUrl.protocol === 'rediss:' ? 6380 : 6379);
         if (parsedUrl.username) {
@@ -684,7 +685,7 @@ export function buildRedisRuntimeConfig(): { url?: string; options: RedisOptions
         }
         if (parsedUrl.protocol === 'rediss:') {
             options.tls = {
-                rejectUnauthorized: process.env.REDIS_TLS_REJECT_UNAUTHORIZED !== 'false'
+                rejectUnauthorized: env.REDIS_TLS_REJECT_UNAUTHORIZED !== 'false'
             };
         }
         if (parsedUrl.pathname && parsedUrl.pathname !== '/') {
@@ -695,26 +696,26 @@ export function buildRedisRuntimeConfig(): { url?: string; options: RedisOptions
         }
 
         return {
-            url: process.env.REDIS_URL,
+            url: env.REDIS_URL,
             options
         };
     }
 
     const redisOptions: RedisOptions = {
         ...options,
-        host: process.env.REDIS_HOST || 'redis',
-        port: parseInt(process.env.REDIS_PORT || '6379', 10),
+        host: env.REDIS_HOST || 'redis',
+        port: parseInt(env.REDIS_PORT || '6379', 10),
     };
 
-    if (process.env.REDIS_USERNAME) {
-        redisOptions.username = process.env.REDIS_USERNAME;
+    if (env.REDIS_USERNAME) {
+        redisOptions.username = env.REDIS_USERNAME;
     }
-    if (process.env.REDIS_PASSWORD) {
-        redisOptions.password = process.env.REDIS_PASSWORD;
+    if (env.REDIS_PASSWORD) {
+        redisOptions.password = env.REDIS_PASSWORD;
     }
-    if (process.env.REDIS_TLS === 'true' || process.env.REDIS_TLS === '1') {
+    if (env.REDIS_TLS === 'true' || env.REDIS_TLS === '1') {
         redisOptions.tls = {
-            rejectUnauthorized: process.env.REDIS_TLS_REJECT_UNAUTHORIZED !== 'false'
+            rejectUnauthorized: env.REDIS_TLS_REJECT_UNAUTHORIZED !== 'false'
         };
     }
 
@@ -823,11 +824,11 @@ export async function getPRAutoMergeInfo(owner: string, repoName: string, prNumb
     try {
         const octokit = await getAuthenticatedOctokit();
 
-        const prResponse = await octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
+        const prResponse = await withGitHubCaller('pr_info', () => octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
             owner,
             repo: repoName,
             pull_number: prNumber
-        });
+        }));
 
         const labels = prResponse.data.labels as Array<{ name: string }>;
         const hasLabel = labels.some(label => label.name === 'auto-merge');
@@ -1087,16 +1088,18 @@ async function requestOpenPRsForCommit(
     repoName: string,
     commitSha: string
 ): Promise<Array<{ number: number }>> {
-    const octokit = await getAuthenticatedOctokit();
-    const { data: pulls } = await octokit.request(
-        'GET /repos/{owner}/{repo}/commits/{commit_sha}/pulls',
-        { owner, repo: repoName, commit_sha: commitSha, headers: { accept: 'application/vnd.github.groot-preview+json' } }
-    );
-    const openPRs = pulls
-        .filter((pr: { state: string }) => pr.state === 'open')
-        .map((pr: { number: number }) => ({ number: pr.number }));
-    if (openPRs.length > 0) return openPRs;
-    return requestOpenPRsWithHead(octokit, owner, repoName, commitSha);
+    return withGitHubCaller('commit_pr_lookup', async () => {
+        const octokit = await getAuthenticatedOctokit();
+        const { data: pulls } = await octokit.request(
+            'GET /repos/{owner}/{repo}/commits/{commit_sha}/pulls',
+            { owner, repo: repoName, commit_sha: commitSha, headers: { accept: 'application/vnd.github.groot-preview+json' } }
+        );
+        const openPRs = pulls
+            .filter((pr: { state: string }) => pr.state === 'open')
+            .map((pr: { number: number }) => ({ number: pr.number }));
+        if (openPRs.length > 0) return openPRs;
+        return requestOpenPRsWithHead(octokit, owner, repoName, commitSha);
+    });
 }
 
 /**
@@ -1199,7 +1202,9 @@ function commitPRsCacheTtlSeconds(key: string, prs: Array<{ number: number }>): 
     return Math.min(COMMIT_PRS_EMPTY_CACHE_TTL_SECONDS * 2 ** (streak - 1), COMMIT_PRS_CACHE_TTL_SECONDS);
 }
 
-type CommitPRsCache = Pick<Redis, 'get' | 'set'>;
+type CommitPRsCache = Pick<Redis, 'get'> & {
+    set: (key: string, value: string, expiration: 'EX', seconds: number) => Promise<unknown>;
+};
 
 async function readCachedCommitPRs(cache: CommitPRsCache, key: string): Promise<Array<{ number: number }> | null> {
     try {
@@ -1221,32 +1226,34 @@ export async function findPRsForCommitCached(
     owner: string,
     repoName: string,
     commitSha: string,
-    cache: CommitPRsCache = getUltrafixStateRedis(),
+    { cache = getUltrafixStateRedis(), deferOnRateLimit = false }: { cache?: CommitPRsCache; deferOnRateLimit?: boolean } = {},
 ): Promise<Array<{ number: number }>> {
     const key = `${COMMIT_PRS_CACHE_KEY_PREFIX}:${owner}:${repoName}:${commitSha}`;
-    const inFlight = commitPRLookupsInFlight.get(key);
-    if (inFlight) return inFlight;
-    const lookup = (async () => {
-        const cached = await readCachedCommitPRs(cache, key);
-        if (cached) return cached;
-        let prs: Array<{ number: number }>;
-        try {
-            prs = await requestOpenPRsForCommit(owner, repoName, commitSha);
-        } catch (error) {
-            logger.warn({ owner, repoName, commitSha, error: (error as Error).message }, 'Failed to find PRs for commit');
-            return [];
-        }
-        try {
-            await cache.set(key, JSON.stringify(prs), 'EX', commitPRsCacheTtlSeconds(key, prs));
-        } catch (error) {
-            logger.debug({ owner, repoName, commitSha, error: (error as Error).message }, 'Failed to cache PRs for commit');
-        }
-        return prs;
-    })();
-    commitPRLookupsInFlight.set(key, lookup);
+    let lookup = commitPRLookupsInFlight.get(key);
+    if (!lookup) {
+        lookup = (async () => {
+            const cached = await readCachedCommitPRs(cache, key);
+            if (cached) return cached;
+            const prs = await requestOpenPRsForCommit(owner, repoName, commitSha);
+            try {
+                await cache.set(key, JSON.stringify(prs), 'EX', commitPRsCacheTtlSeconds(key, prs));
+            } catch (error) {
+                logger.debug({ owner, repoName, commitSha, error: (error as Error).message }, 'Failed to cache PRs for commit');
+            }
+            return prs;
+        })().catch(error => {
+            if (!(error instanceof GitHubRateLimitError)) {
+                logger.warn({ owner, repoName, commitSha, error: (error as Error).message }, 'Failed to find PRs for commit');
+            }
+            throw error;
+        }).finally(() => commitPRLookupsInFlight.delete(key));
+        commitPRLookupsInFlight.set(key, lookup);
+    }
     try {
         return await lookup;
-    } finally {
-        commitPRLookupsInFlight.delete(key);
+    } catch (error) {
+        // A foreground caller sharing this request can keep its existing fallback.
+        if (deferOnRateLimit && error instanceof GitHubRateLimitError) throw error;
+        return [];
     }
 }

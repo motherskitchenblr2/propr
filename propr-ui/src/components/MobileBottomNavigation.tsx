@@ -1,3 +1,4 @@
+import GitHubBudgetStatus from './GitHubBudgetStatus';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import {
@@ -67,7 +68,7 @@ const getNavigationState = (pathname: string, search: string) => {
       pathMatches(pathname, '/repositories') || pathMatches(pathname, '/summaries') ||
       pathMatches(pathname, '/analytics') || pathMatches(pathname, '/llm-logs') ||
       pathMatches(pathname, '/mcp-logs') || pathMatches(pathname, '/ai-agents') ||
-      pathMatches(pathname, '/settings') || pathMatches(pathname, '/admin/members')
+      pathMatches(pathname, '/connect-agent') || pathMatches(pathname, '/settings') || pathMatches(pathname, '/admin/members')
     ),
   };
 };
@@ -98,6 +99,7 @@ const getMoreGroups = (user: CurrentUser | null) => ({
     ...(userHasPermission(user, 'instance.manage_agents')
       ? [{ label: 'Coding agents', to: '/ai-agents', icon: Bot }]
       : []),
+    { label: 'Connect an agent', to: '/connect-agent', icon: Plug },
     { label: 'Settings', to: '/settings', icon: Settings },
     ...(userHasPermission(user, 'instance.manage_members')
       ? [{ label: 'Access', to: '/admin/members', icon: ShieldCheck }]
@@ -220,6 +222,7 @@ const HealthDetails: React.FC<{ systemHealth: HeaderStats['systemHealth'] }> = (
         <ChevronRight className="h-4 w-4 flex-none text-slate-400 transition-transform group-open:rotate-90" aria-hidden="true" />
       </summary>
       <div className="space-y-2 bg-slate-50 px-4 py-3">
+        <GitHubBudgetStatus budgets={systemHealth.githubRateBudgets} sharedInstances={systemHealth.githubSharedInstances} />
         {rows.map(([label, status]) => (
           <div key={label} className="flex items-center justify-between gap-4 text-xs">
             <span className="text-slate-500">{label}</span>

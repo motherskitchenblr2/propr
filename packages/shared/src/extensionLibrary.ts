@@ -1,10 +1,11 @@
 import { z } from 'zod';
 import type { ExtensionOAuthConnectionState } from './extensionOAuth.js';
+import { EXTENSION_AGENT_TYPES, agentRuntimeSupportsExtensions } from './agentRuntimeCapabilities.js';
 import {
   EXTENSION_LIMITS, EXTENSION_PROFILE_VERSION, catalogMcpSchema, extensionAgentAliasSchema, extensionRepositorySchema,
   extensionServerNameSchema, remoteMcpSchema, type ExtensionSecretStatus, type ExtensionSkillBundle,
 } from './extensionProfiles.js';
-import { EXTENSION_PACKAGE_ECOSYSTEMS, extensionPackageEnvConflict, packageServerFields, type ExtensionSecretAcknowledgement } from './extensionPackages.js';
+import { EXTENSION_PACKAGE_ECOSYSTEMS, extensionPackageCheckSchema, extensionPackageEnvConflict, extensionPackageIntegritySchema, packageServerFields, pypiLockSchema, pypiPackageEnvFields, pypiPackageIntegritySchema, type ExtensionSecretAcknowledgement } from './extensionPackages.js';
 
 /**
  * The instance extension library: one list of MCP servers and skill bundle
@@ -13,7 +14,8 @@ import { EXTENSION_PACKAGE_ECOSYSTEMS, extensionPackageEnvConflict, packageServe
  */
 export const EXTENSION_LIBRARY_VERSION = EXTENSION_PROFILE_VERSION;
 export const EXTENSION_LIBRARY_LIMITS = { servers: 32, bundles: 32, repositories: 64, agents: 64 } as const;
-export const EXTENSION_RUNTIMES = ['claude', 'codex'] as const;
+/** Agent types whose runtime resolves library items, from the runtime capability map. */
+export const EXTENSION_RUNTIMES = EXTENSION_AGENT_TYPES;
 
 const itemLimits = {
   /** Empty means every repository. */
@@ -25,11 +27,19 @@ const itemLimits = {
 };
 export const libraryRemoteServerSchema = remoteMcpSchema.extend(itemLimits);
 export const libraryCatalogServerSchema = catalogMcpSchema.extend(itemLimits);
-/** A local server from a pinned npm package, run through the stdio bridge in the task container. */
-export const libraryPackageServerSchema = z.strictObject({
+const packageLibraryFields = {
   name: extensionServerNameSchema, enabled: z.boolean(), tools: remoteMcpSchema.shape.tools, capability: z.enum(['read', 'write']),
   ...packageServerFields, ...itemLimits,
-});
+};
+/** A local server from a pinned registry package, run through the stdio bridge in the task container. */
+export const libraryPackageServerSchema = z.discriminatedUnion('ecosystem', [
+  z.strictObject({ ...packageLibraryFields, ...extensionPackageCheckSchema.options[0].shape, integrity: extensionPackageIntegritySchema.optional() }),
+  z.strictObject({
+    ...packageLibraryFields, ...pypiPackageEnvFields, ...extensionPackageCheckSchema.options[1].shape, integrity: pypiPackageIntegritySchema.optional(),
+    /** Server-owned wheel lock. The server replaces any client-supplied lock on save. */
+    pypiLock: pypiLockSchema.optional(),
+  }),
+]);
 export const extensionLibraryServerSchema = z.discriminatedUnion('kind', [libraryRemoteServerSchema, libraryCatalogServerSchema, libraryPackageServerSchema]);
 export type ExtensionLibraryPackageServer = z.infer<typeof libraryPackageServerSchema>;
 export const extensionLibrarySkillSchema = z.strictObject({ bundleId: z.uuid(), enabled: z.boolean(), ...itemLimits });
@@ -103,9 +113,12 @@ export function serializeAutomationExtensions(value: AutomationExtensions | null
   return JSON.stringify({ servers: value?.servers ?? [], skills: value?.skills ?? [] });
 }
 
-export type ExtensionSkipReason = 'not_found' | 'disabled' | 'runtime' | 'repository' | 'agent' | 'write_not_authorized' | 'secret_not_configured' | 'oauth_not_connected' | 'oauth_needs_sign_in' | 'run_limit' | 'package_unavailable' | 'package_integrity_mismatch';
-/** Skip reasons of an item whose credential is missing: reported for auto-applied items too. */
-const CREDENTIAL_SKIP_REASONS: readonly ExtensionSkipReason[] = ['secret_not_configured', 'oauth_not_connected', 'oauth_needs_sign_in'];
+export type ExtensionSkipReason = 'not_found' | 'disabled' | 'runtime' | 'repository' | 'agent' | 'write_not_authorized' | 'secret_not_configured' | 'oauth_not_connected' | 'oauth_needs_sign_in' | 'run_limit' | 'package_unavailable' | 'package_integrity_mismatch' | 'agent_runtime_unsupported';
+/**
+ * Skip reasons reported for auto-applied items too: a missing credential, or a
+ * runtime without extension support (the item would otherwise apply).
+ */
+const REPORTED_AUTO_SKIP_REASONS: readonly ExtensionSkipReason[] = ['secret_not_configured', 'oauth_not_connected', 'oauth_needs_sign_in', 'runtime'];
 export interface ExtensionSkippedItem {
   kind: 'server' | 'skill';
   /** Server name or skill bundle id. */
@@ -120,6 +133,8 @@ export interface ExtensionResolutionContext {
   repository?: string | readonly string[];
   agentAlias: string;
   runtime: string;
+  /** The runtime's resolved CLI version, for the capability map's version predicate. */
+  cliVersion?: string | null;
   additional?: { servers?: readonly string[]; skills?: readonly string[] } | null;
   /** Include `autoApply` items; default true. */
   autoApply?: boolean;
@@ -132,7 +147,7 @@ export interface ResolvedExtensionSkill extends ExtensionLibrarySkill { bundle: 
 export interface ResolvedExtensionSet {
   servers: ExtensionLibraryServer[];
   skills: ResolvedExtensionSkill[];
-  /** Explicit entries that were not applied, and auto items whose credential is missing. */
+  /** Explicit entries that were not applied, auto items whose credential is missing, and auto items the runtime cannot receive. */
   skipped: ExtensionSkippedItem[];
   /** Applicable items left out by the per-run limits. */
   omitted: ExtensionSkippedItem[];
@@ -151,7 +166,6 @@ const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 /** Why an item does not apply to a run, or null when it does (ignoring `autoApply` and per-run limits). */
 export function extensionItemSkipReason(library: LibraryView, item: ExtensionLibraryServer | ExtensionLibrarySkill, context: Omit<ExtensionResolutionContext, 'additional' | 'limits' | 'autoApply'>): ExtensionSkipReason | null {
   if (!item.enabled) return 'disabled';
-  if (!(EXTENSION_RUNTIMES as readonly string[]).includes(context.runtime)) return 'runtime';
   if (item.repositories.length) {
     const repositories = runRepositories(context.repository);
     // Every repository of the run must be within the item's limit.
@@ -170,6 +184,8 @@ export function extensionItemSkipReason(library: LibraryView, item: ExtensionLib
     if (item.kind === 'catalog' && library.secrets?.[item.name]?.configured === false) return 'secret_not_configured';
     if (item.kind === 'package' && item.secretEnv.length && library.secrets && !library.secrets[item.name]?.configured) return 'secret_not_configured';
   } else if (library.skillBundles && !library.skillBundles.some(b => b.id === item.bundleId)) return 'not_found';
+  // Checked last, so an item reported as `runtime` is one that would otherwise apply.
+  if (!agentRuntimeSupportsExtensions(context.runtime, context.cliVersion)) return 'runtime';
   return null;
 }
 
@@ -200,7 +216,7 @@ export function resolveExtensionSet(library: LibraryView, context: ExtensionReso
       for (const item of [...items].sort((a, b) => compare(sortKey(a), sortKey(b)) || compare(key(a), key(b)))) {
         if (!item.autoApply || explicit.includes(item)) continue;
         const reason = extensionItemSkipReason(library, item, context);
-        if (reason && CREDENTIAL_SKIP_REASONS.includes(reason)) skipped.push({ kind, name: key(item), reason, source: 'auto' });
+        if (reason && REPORTED_AUTO_SKIP_REASONS.includes(reason)) skipped.push({ kind, name: key(item), reason, source: 'auto' });
         else if (!reason) automatic.push(item);
       }
     }
@@ -257,6 +273,17 @@ export function taskRunExtensionRequest(input: { kind: 'issue' | 'pull_request';
   const labels = (input.labels ?? []).map(label => (typeof label === 'string' ? label : label?.name ?? '')).filter(Boolean);
   const base = input.base ?? { autoApply: true, servers: [], skills: [] };
   return { ...base, repositories: base.repositories ?? [input.repository], allowWrite: base.allowWrite === true || input.allowWrite === true, kind: input.kind, labels };
+}
+
+/** The New Task preview: library items that would apply automatically to a task for this repository and agent. */
+export interface TaskExtensionsPreview {
+  qualified: boolean;
+  revision: number;
+  servers: { name: string; capability: 'read' | 'write' }[];
+  skills: { name: string }[];
+  runtimeHints?: { runtime: string; restrictedNetwork?: 'refused' | 'dns-allowlist'; droppedExtensions?: string[]; droppedCatalogStdio?: string[] };
+  /** Present when the agent's runtime cannot receive extensions but library items would otherwise apply. */
+  unsupported?: { agentAlias: string; runtime: string };
 }
 
 /** Machine-readable library contract. */

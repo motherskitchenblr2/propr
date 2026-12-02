@@ -5,6 +5,8 @@ import { getOpenRouterId } from '../config/modelAliases.js';
 import { getModelPricing } from '../services/pricingService.js';
 import { calculateCostWithCachePricing } from './tokenCalculation.js';
 import { claimExecutionStage, releaseExecutionStage, metricsCorrelationId, insertExecutionRow, ALREADY_PERSISTED, type StageClaim } from './llmMetricsExecutionClaim.js';
+import { computeUsageColumns, normalizeStoredReasoningLevel } from './llmExecutionColumns.js';
+import { persistConversationDetails } from './llmMetricsDetails.js';
 import type { RedisConnectionOptions, ClaudeResult, IssueRef, RecordMetricsOptions, ModelPricing, ExtractedMetrics, AggregatedMetrics, PersistMetrics, ConversationDetailParams, ConversationDetail, ConversationStep, MessageContent, LLMMetricsSummary, ModelMetrics, DailyMetric, LLMMetricsSummaryResult, LLMMetricsData, TokenUsage } from './llmMetrics.types.js';
 
 const REDIS_HOST: string = process.env.REDIS_HOST ?? '127.0.0.1';
@@ -92,23 +94,21 @@ function toPersistedTokenUsage(tokens: CumulativeTokenUsage): TokenUsage {
     return usage;
 }
 
+/** A provider-reported cost is a finite non-negative number; anything else counts as not reported. */
+const reportedProviderCost = (claudeResult: ClaudeResult | null): number | undefined =>
+    typeof claudeResult?.providerCostUsd === 'number' && Number.isFinite(claudeResult.providerCostUsd) && claudeResult.providerCostUsd >= 0 ? claudeResult.providerCostUsd : undefined;
+
 async function calculateCost(model: string, tokens: CumulativeTokenUsage, claudeResult: ClaudeResult | null): Promise<number> {
+    const providerCost = reportedProviderCost(claudeResult);
+    if (providerCost !== undefined) { logger.info({ model, providerCostUsd: providerCost }, 'Using provider-reported cost'); return providerCost; }
     const openRouterId = getOpenRouterId(model);
     const pricing = await getModelPricing(openRouterId) as ModelPricing | null;
     const { inputTokens, outputTokens, cacheCreationTokens, cacheReadTokens } = tokens;
-    logger.info({ model, openRouterId, pricingFound: !!pricing, pricing, inputTokens, outputTokens, cacheCreationTokens, cacheReadTokens },
-        'Cost calculation: looking up pricing');
+    logger.info({ model, openRouterId, pricingFound: !!pricing, pricing, inputTokens, outputTokens, cacheCreationTokens, cacheReadTokens }, 'Cost calculation: looking up pricing');
     const hasTokens = inputTokens > 0 || outputTokens > 0 || cacheCreationTokens > 0 || cacheReadTokens > 0;
     let calculatedCostUsd = 0;
     if (pricing && hasTokens) {
-        calculatedCostUsd = calculateCostWithCachePricing(model, {
-            inputTokens,
-            outputTokens,
-            cacheCreationTokens,
-            cacheReadTokens,
-            totalInputWithCache: tokens.totalInputWithCache,
-            totalTokens: tokens.totalInputWithCache + outputTokens
-        }, pricing);
+        calculatedCostUsd = calculateCostWithCachePricing(model, { ...tokens, totalTokens: tokens.totalInputWithCache + outputTokens }, pricing);
         logger.info({ model, openRouterId, calculatedCostUsd }, 'Calculated dynamic cost with cache pricing');
     } else if (!pricing) { logger.warn({ model, openRouterId }, 'No pricing found for model - cost will be 0 or fallback'); }
     else { logger.warn({ model, inputTokens, outputTokens }, 'No token data available - cost will be 0 or fallback'); }
@@ -161,7 +161,6 @@ function getGenericStepPayload(step: GenericConversationStep): {
     return getFallbackPayload(step);
 }
 function calculateMessageCost(messageTokens: number, totalTokens: number, costUsd: number): number | null { return totalTokens > 0 && costUsd > 0 ? (messageTokens / totalTokens) * costUsd : null; }
-function calculateDurationMs(step: ConversationStep, index: number, conversationLog: ConversationStep[]): number | null { return index <= 0 || !step.timestamp || !conversationLog[index - 1].timestamp ? null : new Date(step.timestamp).getTime() - new Date(conversationLog[index - 1].timestamp!).getTime(); }
 function getStepTokenUsage(step: ConversationStep, genericStep: GenericConversationStep) { return { inputTokens: step.message?.usage?.input_tokens ?? genericStep.usage?.input_tokens ?? null, outputTokens: step.message?.usage?.output_tokens ?? genericStep.usage?.output_tokens ?? null }; }
 function getStepContent(step: ConversationStep, hasClaudeMessage: boolean, genericPayload: ReturnType<typeof getGenericStepPayload> | null): string | null { return hasClaudeMessage ? JSON.stringify(step.message) : genericPayload?.content ?? null; }
 function getStepMetadata(step: ConversationStep, hasClaudeMessage: boolean): string | null { return hasClaudeMessage ? (step.metadata ? JSON.stringify(step.metadata) : null) : JSON.stringify(step); }
@@ -176,12 +175,14 @@ function buildConversationDetail(params: ConversationDetailParams): Conversation
     const { inputTokens, outputTokens } = getStepTokenUsage(step, genericStep);
     const messageTokens = (inputTokens ?? 0) + (outputTokens ?? 0);
     const genericPayload = hasClaudeMessage ? null : getGenericStepPayload(genericStep);
+    const previousTimestamp = conversationLog[index - 1]?.timestamp;
+    const elapsed = Date.parse(step.timestamp || '') - Date.parse(previousTimestamp || '');
     return {
         execution_id: executionId, sequence_number: index,
         event_timestamp: step.timestamp ?? new Date().toISOString(),
         event_type: step.type ?? 'unknown',
         content: getStepContent(step, hasClaudeMessage, genericPayload),
-        duration_ms: calculateDurationMs(step, index, conversationLog),
+        duration_ms: Number.isFinite(elapsed) ? Math.max(0, elapsed) : null,
         token_count_input: inputTokens,
         token_count_output: outputTokens,
         cost_usd: calculateMessageCost(messageTokens, totalTokens, costUsd),
@@ -214,30 +215,15 @@ async function processConversationLog(params: ProcessConversationLogParams): Pro
         buildConversationDetail({ step, index, executionId, conversationLog: claudeResult.conversationLog!, totalTokens, costUsd })
     );
 
-    if (detailsArray.length > 0) {
-        logger.info({
-            correlationId, taskId,
-            sampleDetail: {
-                sequence: detailsArray[0].sequence_number, type: detailsArray[0].event_type,
-                hasContent: !!detailsArray[0].content, contentPreview: detailsArray[0].content?.substring(0, 100),
-                inputTokens: detailsArray[0].token_count_input, outputTokens: detailsArray[0].token_count_output,
-                toolName: detailsArray[0].tool_name
-            }
-        }, 'DEBUG: Sample detail before insert');
-        await db('llm_execution_details').insert(detailsArray);
-    }
+    await persistConversationDetails(detailsArray, { correlationId, taskId, executionId });
 }
-/** The level exactly as the agent ran it (`auto` included); blank or absent is unknown. */
-function normalizeStoredReasoningLevel(level: string | null | undefined): string | null {
-    return typeof level === 'string' && level.trim() ? level.trim() : null;
-}
-interface PersistedExecution { executionId: number | string; taskId: string | null; }
+interface PersistedExecution { executionId: number | string; taskId: string | null; detailsPersisted: boolean; }
 /**
  * Writes the execution row and its details; the row once inserted, even if its
- * details then fail, `already_persisted` when the execution id already has a
+ * details then fail (the failure is logged as incomplete details), `already_persisted` when the execution id already has a
  * row, else null.
  */
-async function persistToDatabase(claudeResult: ClaudeResult, taskId: string | null, metrics: PersistMetrics): Promise<PersistedExecution | typeof ALREADY_PERSISTED | null> {
+export async function persistToDatabase(claudeResult: ClaudeResult, taskId: string | null, metrics: PersistMetrics): Promise<PersistedExecution | typeof ALREADY_PERSISTED | null> {
     const { sessionId, conversationId, executionTimeMs, model, success, numTurns, costUsd, tokenUsage, cacheUsageReported, correlationId, reasoningLevel } = metrics;
     let persisted: PersistedExecution | null = null;
     try {
@@ -262,16 +248,23 @@ async function persistToDatabase(claudeResult: ClaudeResult, taskId: string | nu
             cache_creation_input_tokens: tokenUsage?.cache_creation_input_tokens ?? null,
             cache_read_input_tokens: tokenUsage?.cache_read_input_tokens ?? null,
             cache_usage_reported: cacheUsageReported ?? null,
-            reasoning_level: normalizeStoredReasoningLevel(reasoningLevel)
+            reasoning_level: normalizeStoredReasoningLevel(reasoningLevel),
+            ...computeUsageColumns(claudeResult.computeUsage)
         };
         const executionId = await insertExecutionRow(db, executionData, claudeResult.executionId, { correlationId, taskId });
         if (executionId === ALREADY_PERSISTED) return executionId;
-        persisted = { executionId, taskId: effectiveTaskId };
+        persisted = { executionId, taskId: effectiveTaskId, detailsPersisted: false };
 
         await processConversationLog({ claudeResult, executionId, costUsd, correlationId, taskId: effectiveTaskId });
+        persisted.detailsPersisted = true;
         logger.debug({ correlationId, taskId: effectiveTaskId, executionId }, 'LLM metrics persisted to database');
     } catch (error) {
-        logger.error({ error: (error as Error).message, stack: (error as Error).stack, correlationId, taskId }, 'Failed to persist LLM metrics to database');
+        if (persisted) {
+            logger.error({ error: (error as Error).message, stack: (error as Error).stack, correlationId, taskId, executionId: persisted.executionId, detailCount: claudeResult.conversationLog?.length ?? 0 },
+                'LLM execution row persisted but its conversation details are incomplete');
+        } else {
+            logger.error({ error: (error as Error).message, stack: (error as Error).stack, correlationId, taskId }, 'Failed to persist LLM metrics to database');
+        }
     }
     return persisted;
 }

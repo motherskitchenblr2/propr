@@ -2,6 +2,7 @@ import {
   getManagedAgentConfigPath,
   getAntigravityCompatibilityRoute,
   isAgentLoginSupported,
+  supportsPastedAgentCredentials,
   type ReasoningLevel,
 } from '@propr/shared';
 import type { AgentConfig } from '../../api/proprApi';
@@ -11,7 +12,27 @@ import {
 } from '../../config/modelDefinitions';
 
 export type AgentFormData = Omit<AgentConfig, 'id'> & { id?: string };
-export type CredentialSetup = 'login' | 'existing';
+export type CredentialSetup = 'login' | 'paste' | 'existing';
+
+/** The pasted-credential section shows on every edit and on a new agent set up by pasting. */
+export function showsPastedCredentials(type: AgentType, isEditing: boolean, credentialSetup: CredentialSetup): boolean {
+  return supportsPastedAgentCredentials(type) && (isEditing || credentialSetup === 'paste');
+}
+
+/** Stored credentials belong to the saved agent only while its type is unchanged. */
+export function storedCredentialAgentId(agent: AgentConfig | null, type: AgentType): string | undefined {
+  return agent && agent.type === type ? agent.id : undefined;
+}
+
+/** Credential setups a new agent of this type can choose. */
+export function credentialSetupOptions(type: AgentType): { value: CredentialSetup; label: string }[] {
+  if (!isAgentLoginSupported(type)) return [];
+  return [
+    { value: 'login', label: type === 'pi' ? 'Log in to a provider' : 'Log in to a new account' },
+    ...(supportsPastedAgentCredentials(type) ? [{ value: 'paste' as const, label: 'Paste a key or token' }] : []),
+    { value: 'existing', label: 'Use existing config' },
+  ];
+}
 
 export function updateModelReasoningLevel(
   formData: AgentFormData,
@@ -28,6 +49,7 @@ export function validateAgentFormData(
   formData: AgentFormData,
   existingAliases: string[],
   originalAlias?: string,
+  allowEmptyModels = false,
 ): Record<string, string> {
   const errors: Record<string, string> = {};
   if (!formData.alias) errors.alias = 'Alias is required';
@@ -37,7 +59,7 @@ export function validateAgentFormData(
     errors.alias = 'This alias is already in use';
   }
   if (!formData.configPath) errors.configPath = 'Config path is required';
-  if (formData.supportedModels.length === 0) errors.supportedModels = 'At least one model is required';
+  if (!allowEmptyModels && formData.supportedModels.length === 0) errors.supportedModels = 'At least one model is required';
   return errors;
 }
 

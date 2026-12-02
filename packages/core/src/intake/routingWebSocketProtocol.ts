@@ -454,6 +454,7 @@ export interface RoutingFrame {
     plan?: string;
     hasPlusAccess?: boolean;
     activeSeats?: number;
+    activeInstances?: number;
     allowedSeats?: number;
     seatsRemaining?: number;
     billingCycleResetAt?: string;
@@ -625,16 +626,9 @@ export async function pullDeliveryPayload(opts: PullDeliveryPayloadOptions): Pro
  * `{ rawPayload }` (mirroring the inline `event` frame shape).
  */
 export function extractPulledPayload(body: unknown): unknown {
-    if (body && typeof body === 'object') {
-        const obj = body as { rawPayload?: unknown; payload?: { rawPayload?: unknown } | null };
-        if (obj.payload?.rawPayload !== undefined && obj.payload.rawPayload !== null) {
-            return obj.payload.rawPayload;
-        }
-        if (obj.rawPayload !== undefined && obj.rawPayload !== null) {
-            return obj.rawPayload;
-        }
-    }
-    return body;
+    if (body === null || typeof body !== 'object') return body;
+    const obj = body as { rawPayload?: unknown; payload?: { rawPayload?: unknown } | null };
+    return obj.payload?.rawPayload ?? obj.rawPayload ?? body;
 }
 
 /** Resolve the credential for a payload pull: frame token, else cached token. */
@@ -745,12 +739,16 @@ export interface RoutingWebSocketIntakeServiceOptions extends DeliveryInterestSe
      * SIGINT/SIGTERM handler forever.
      */
     shutdownDrainTimeoutMs?: number;
+    /** Timeout for the HTTP wake hint and any missing-target repair (default 10 s). */
+    wakeHintTimeoutMs?: number;
+    /** Wake URL to re-register if Connect reports the target missing. */
+    wakeTarget?: string;
     /**
      * WebSocket constructor to use. Defaults to a lazy import of the `ws`
      * package; primarily a seam for tests to inject a fake transport.
      */
     webSocketFactory?: WebSocketCtor;
-    /** `fetch` implementation for payload pulls; defaults to the global `fetch`. */
+    /** `fetch` implementation for relay HTTP requests; defaults to the global `fetch`. */
     fetchImpl?: FetchLike;
     /**
      * Clock used to stamp the last-ACK time exposed via `getStatus`.

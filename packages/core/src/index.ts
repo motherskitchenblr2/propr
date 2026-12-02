@@ -32,6 +32,7 @@ export { buildAnalysisSafetySuffix } from './agents/impl/utils/analysisPromptSaf
 export { sanitizeAgentReport } from './agents/agentReportSanitizer.js';
 export { resolveEffectiveContextRepositories } from './agents/agentGitAccess.js';
 export { formatResetTime, addModelSpecificDelay, parseResetTimeFromMessage, calculateNextRoundHourPlus2Minutes, formatRetryTime, hoursUntil } from './utils/scheduling.js';
+export { isGithubUserWhitelisted } from './utils/userWhitelist.js';
 export { filterCommentByAuthor, checkCommentTrigger, checkCommentIgnore } from './utils/commentFilters.js';
 export { ensureGitRepository } from './utils/git/gitValidation.js';
 export { safeRemoveLabel, safeAddLabel, safeUpdateLabels } from './utils/github/labelOperations.js';
@@ -41,10 +42,12 @@ export { formatSubscriptionUsage } from './utils/github/formatSubscriptionUsage.
 export type { SubscriptionUsageRecord, SubscriptionUsageMetrics } from './utils/github/formatSubscriptionUsage.js';
 
 export { getGitHubInstallationToken, getAuthenticatedOctokit, validateGithubIntakePrerequisites } from './auth/githubAuth.js';
+export { readGitHubRateBudgets, setGitHubRateBudgetStorage, WRITE_GITHUB_RATE_WINDOW, type GitHubRateBudget } from './auth/githubRateLimit.js';
 export type { PaginatedOctokitInstance } from './auth/githubAuth.js';
 export { buildAuthPayload, generateAuthToken, verifyAuthToken, AUTH_TOKEN_MAX_AGE_MS, AUTH_TOKEN_MAX_CLOCK_SKEW_MS, signAgentRunGrantRequest } from './auth/systemTaskAuth.js';
 
 export * from './config/configManager.js';
+export { enableConfigReadCache, invalidateConfigReadCache } from './config/configStore.js';
 // Note: loadUltrafixRatingGoal, loadUltrafixMaxCycles, loadUltrafixPauseSeconds, loadPrReviewModel
 // are re-exported via configManager.ts (which re-exports from configManagerUltrafix.ts).
 // Do NOT add explicit re-exports here — they would conflict with the wildcard export above.
@@ -91,9 +94,9 @@ export type { PlanIssueDefaultSelection } from './config/planIssueDefaultSelecti
 export { getPlanIssueDefaultSelection } from './config/planIssueDefaultSelection.js';
 export type { PlanIssueSelectionAgent } from './config/planIssueDefaultSelection.js';
 export { resolveConfiguredModel } from './config/configuredModel.js';
-export { resolveModelAlias, getDefaultModel, getPreferredModelForAgent, getModelShortName, getModelName, MODEL_ALIASES, MODEL_SHORT_NAMES, resolveLlmLabel, getOpenRouterId, getAgentTypeFromModel, resolveCustomLabel, getAllCustomLabels, findMatchingModel, resolveReviewModels, ReviewModelResolutionError, NoDefaultModelConfiguredError } from './config/modelAliases.js';
+export { resolveModelAlias, getDefaultModel, getPreferredModelForAgent, getModelShortName, getModelName, MODEL_ALIASES, MODEL_SHORT_NAMES, resolveLlmLabel, getOpenRouterId, getAgentTypeFromModel, resolveCustomLabel, getAllCustomLabels, findMatchingModel, resolveReviewModels, ReviewModelResolutionError, NoDefaultModelConfiguredError, UnknownAgentAliasError } from './config/modelAliases.js';
 export type { LlmLabelResolution, ReviewAssignment } from './config/modelAliases.js';
-export { CLAUDE_MODELS, CODEX_MODELS, ANTIGRAVITY_MODELS, OPENCODE_MODELS, VIBE_MODELS, ALL_MODELS, AGENT_MODELS, AGENT_DISPLAY, AGENT_DISPLAY_ORDER, MODEL_INFO_MAP, AGENT_DEFAULTS, typeBadgeColors } from './config/modelDefinitions.js';
+export { CLAUDE_MODELS, CODEX_MODELS, ANTIGRAVITY_MODELS, OPENCODE_MODELS, VIBE_MODELS, PI_MODELS, ALL_MODELS, AGENT_MODELS, AGENT_DISPLAY, AGENT_DISPLAY_ORDER, MODEL_INFO_MAP, AGENT_DEFAULTS, typeBadgeColors } from './config/modelDefinitions.js';
 export type { AgentType as ModelAgentType, AgentDisplayInfo, ModelInfo } from './config/modelDefinitions.js';
 export { getEffectiveTokenLimit, getModelHardLimit, DEFAULT_CONTEXT_LEVEL, MIN_CONTEXT_LEVEL, MAX_CONTEXT_LEVEL, EFFECTIVE_MAX_RATIO, MODEL_LIMITS } from './config/modelLimits.js';
 export type { ContextLevel } from './config/modelLimits.js';
@@ -139,6 +142,12 @@ export {
     createWorker,
     shutdownQueue
 } from './queue/taskQueue.js';
+export {
+    decideIssueDiskPressure,
+    issueDiskPressureMaxWaitMs,
+    ISSUE_DISK_PRESSURE_RETRY_DELAYS_MS,
+    type IssueDiskPressureWaitData,
+} from './queue/issueDiskPressureDeferral.js';
 export type {
     IssueJobData,
     AgentCapacityDeferralData,
@@ -173,6 +182,7 @@ export { retryPendingEpicMergeProgress } from './webhook/epicPRHandler.js';
 export { processWebhookEvent, initializeWebhookHandler, getWebhookDeliveryInterest, SUPPORTED_WEBHOOK_EVENTS } from './webhook/webhookHandler.js';
 export type { WebhookEventType, RepositoryFilter, DetectedIssue, IssueProcessor, CommentProcessor, CommentDeletedHandler, CommentEditedHandler, CheckRunProcessor, WebhookHandlerOptions } from './webhook/webhookHandler.js';
 export { RoutingWebSocketIntakeService } from './intake/RoutingWebSocketIntakeService.js';
+export * from './intake/routingIdleFrames.js';
 export { buildDeliveryInterest, DELIVERY_INTEREST_CAPABILITY, MAX_INTEREST_FRAME_BYTES, MAX_INTEREST_REPOSITORIES, type DeliveryInterest, type DeliveryInterestEventRule } from './intake/routingDeliveryInterest.js';
 export type { RoutingWebSocketIntakeServiceOptions, RoutingWebSocketStatus, ConnectAccountStatus, MinimalWebSocket, RawData, WebSocketCtor, FetchLike, DeliveryAckBilling, DeliveryAckEvidence, DeliveryAckStatus, DeliveryDisposition } from './intake/RoutingWebSocketIntakeService.js';
 // The routing wire-protocol primitives (BoundedDeliverySet, BoundedTokenCache,
@@ -248,7 +258,7 @@ export type {
   ReadRepositoryFileResult,
   RepositoryRetrievalErrorKind,
 } from './services/repositoryRetrievalService.js';
-export { generatePlan, refinePlan, normalizeRefinedPlan, RefinementOutputError, REFINEMENT_OUTPUT_INVALID, generateContextPreview, checkoutBranch, PlanningFailedError, BranchNotFoundError, buildFullContext } from './services/taskPlanningService.js';
+export { generatePlan, refinePlan, normalizeRefinedPlan, RefinementOutputError, REFINEMENT_OUTPUT_INVALID, generateContextPreview, checkoutBranch, PlanningFailedError, PlanImportInputError, BranchNotFoundError, buildFullContext } from './services/taskPlanningService.js';
 export type { GeneratePlanOptions, RefinePlanOptions, RefinePlanResult, RefinePlanEstimation, GenerateContextPreviewOptions, PreviewResult, PreviewStats, SmartFileSelection, TaskDraftConfig, Granularity } from './services/taskPlanningService.js';
 export type { IncompleteRefinedTask, NormalizedRefinedPlan, RefinementOutputDetails, RefinementOutputFailureReason } from './services/taskPlanningService.js';
 export { parseExistingContextConfig } from './services/planning/previewUtils.js';
@@ -363,6 +373,60 @@ export type {
     RuntimePackageValidation
 } from './agents/runtime/agentRuntimePackages.js';
 export * from './agents/runtime/agentRuntimePackageVerification.js';
+export { buildAgentExecutionCapabilities, describeAgentExecutionRuntime } from './agents/runtime/agentExecutionCapabilities.js';
+export { agentRuntimePackagesDigest, agentRuntimeUsage, describeRemoteAgentRuntimePackageInstall, effectiveAgentRuntimeName, publishWorkerAgentRuntime, remoteAgentRuntimeConfigured,
+    remoteAgentRuntimePackageInstall, type AgentRuntimeUsage } from './agents/runtime/agentRuntimePackageProfile.js';
+export { acceptRemoteAgentRuntimePackages, describeAgentRuntimePackageRuntimes, loadAcceptedRemoteAgentRuntimePackages, remoteAgentRuntimePackageTargets,
+    warmRemoteAgentRuntimePackageIndexes, type AgentRuntimePackageRuntimeState, type RemoteRuntimePackageRecord,
+    type RemoteRuntimePackageRecords } from './agents/runtime/agentRuntimeRemotePackages.js';
+export { AGENT_IMAGE_PACKAGE_BASE, DEFAULT_SPRITE_PACKAGE_BASE, loadSpritePackageBase, parseSpritePackageBaseProbe,
+    type AgentRuntimePackageBase } from './agents/runtime/agentRuntimePackageBases.js';
+export type * from './agents/runtime/types.js';
+export { AgentRunSpecBuilder, agentRunEnvironment, agentRunMounts, agentRunMcpGrant, agentRunNetwork } from './agents/runtime/agentRunSpec.js';
+export { renderDockerRunArgs } from './agents/runtime/dockerRunArgs.js';
+export * from './agents/runtime/computeUsage.js';
+export { ComputeUsageAccumulator, parseCgroupReport, parseDockerSize, parseDockerStatsLine, type ComputeUsageSample } from './agents/runtime/computeUsageSampler.js';
+export { COMPUTE_USAGE_SAMPLE_MS_ENV, DEFAULT_COMPUTE_USAGE_SAMPLE_MS, DockerComputeUsageSampler, resolveComputeUsageSampleMs } from './agents/runtime/dockerComputeUsage.js';
+export * from './agents/credentials/broker.js';
+export * from './agents/credentials/providerManifests.js';
+export {
+    applyPastedCredential, describePastedCredentials, MAX_PASTED_CREDENTIAL_BYTES, PastedCredentialError, removePastedCredential, storedLoginPresent,
+    withoutPastedClaudeAuthentication,
+    type CredentialFileReader,
+} from './agents/credentials/pastedCredentials.js';
+export { environmentCredentialPresent, storedConfigCredentialPresent } from './agents/credentials/configuredCredentials.js';
+export { readCredentialStoreFile, writeCredentialStoreFiles, type CredentialStoreWrite, type CredentialStoreWrites, type CredentialStoreWriterOptions } from './agents/credentials/credentialStoreWriter.js';
+export {
+    withCredentialStoreLock, CredentialStoreLockTimeoutError, CredentialStoreLeaseRevokedError, type CredentialStoreLease, type CredentialStoreLockOptions,
+} from './agents/credentials/credentialStoreLock.js';
+export {
+    AGENT_CREDENTIAL_BROKER_ENV, AGENT_CREDENTIAL_RUN_DIR_ENV, collectStagedCredentials, credentialRunRoot, resolveCredentialBrokerMode, stageAgentRunCredentials,
+    type CredentialBrokerMode, type StagedAgentRunCredentials,
+} from './agents/credentials/hostCredentialStaging.js';
+export { FlyMachinesRuntime } from './agents/runtime/flyMachinesRuntime.js';
+export { SpritesRuntime } from './agents/runtime/spritesRuntime.js';
+export {
+    REMOTE_LOGIN_HOME, REMOTE_LOGIN_SLOT_WAIT_MS, RemoteLoginCapacityError, sizeOpenCodeLoginPty, type RemoteLoginProcess, type RemoteLoginRequest,
+} from './agents/runtime/remoteLogin.js';
+export { checkRemoteRuntimeReadiness, type RemoteRuntimeReadiness, type RemoteRuntimeReadinessDeps } from './agents/runtime/remoteRuntimeReadiness.js';
+export {
+    FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME, selectedAgentRuntimeName,
+} from './agents/runtime/runtimeSelection.js';
+export { AgentRunStoppedError, DockerRuntime, DOCKER_RUNTIME_CAPABILITIES, type AgentRunOptions } from './agents/runtime/dockerRuntime.js';
+export {
+    AGENT_RUNTIME_ENV, DEFAULT_AGENT_RUNTIME, assertAgentRuntimeSupports, assertNativeGoalRuntime, closeAgentRuntimes, getAgentRuntime, registerAgentRuntime,
+    registeredAgentRuntimes, resolveAgentRuntimeKind, runAgent, withAgentRunNetworkRequirement, type AgentRuntimeFactory, type ProviderAgentRuntime,
+    AgentRuntimeCapabilityError, restrictedNetworkRefusal, runtimePackagesRefusal, runtimeSupportsMcpReachableUrl, type AgentRuntimeCapability,
+} from './agents/runtime/registry.js';
+export { OPEN_AGENT_RUN_NETWORK_POLICY, agentRunEgressRules, agentRunNetworkPolicy, withAgentRunNetworkPolicy } from './agents/runtime/agentRunNetworkPolicy.js';
+export { agentRunMcpReachableUrl, agentRunMcpTransportFor, planAgentRunMcpTransport, type AgentRunMcpTransportPlan } from './agents/runtime/agentRunMcpTransport.js';
+export { readAgentRuntimeCapabilityReport, type AgentRuntimeCapabilityReport, type AgentRuntimeCapabilityReportOptions } from './agents/runtime/agentRuntimeCapabilityReport.js';
+export { DOCKER_RESTRICTED_NETWORK_ENFORCEMENT, executeDockerRunWithSpecNetwork } from './agents/runtime/dockerNetwork.js';
+export {
+    BindWorkspaceTransport, WORKSPACE_TRANSPORT_ENV, WorkspaceTransportError, createWorkspaceTransport, resolveWorkspaceTransportMode,
+    runWithWorkspaceTransport, runtimeWorkspaceTransports, type PreparedWorkspace, type WorkspaceCompletionOptions, type WorkspaceRunOutcome,
+    type WorkspaceTransport,
+} from './git/workspaceTransport.js';
 export {
     clearAgentRuntimePackageCatalogCache,
     searchAgentRuntimePackages,
@@ -375,6 +439,17 @@ export type {
     AgentRuntimePackageSearchResult,
     AgentRuntimePackageSource
 } from './agents/runtime/agentRuntimePackageCatalog.js';
+export {
+    AGENT_IMAGE_APT_SOURCES,
+    AGENT_RUNTIME_PACKAGE_INDEX_WARNING,
+    AgentRuntimePackageUnavailableError,
+    assertAgentRuntimePackagesInIndex,
+    createAgentImagePackageIndex,
+    findUnavailableAgentRuntimePackages,
+    setAgentImagePackageIndexLoader,
+    validateAgentRuntimePackagesWithIndex
+} from './agents/runtime/agentRuntimePackageIndex.js';
+export type { AgentImagePackageIndex, AgentRuntimePackageIndexValidation, AgentRuntimePackageTarget } from './agents/runtime/agentRuntimePackageIndex.js';
 export { generateClaudePrompt } from './claude/prompts/promptGenerator.js';
 export type { IssueLabel, IssueUser, IssueComment, GenerateClaudePromptOptions } from './claude/prompts/promptGenerator.js';
 
@@ -400,15 +475,16 @@ export type {
 } from './agents/impl/utils/antigravityOutputParser.js';
 
 export {
-    getReposFromEnv,
     getRepos,
     isMonitoredRepository, monitoredRepositoryFilter, isAutoCiFollowupEnabledForRepository, isCancelCiDuringFollowupEnabledForRepository,
     getCancelCiDuringFollowupWorkflowsForRepository,
     getNonBlockingChecksForRepository,
     resolveRepositoryAutoAssignment,
     type RepositoryAutoAssignment,
-    resolveMonitoredRepositories,
     getAiPrimaryTag,
+    getFollowupKeywords,
+    bootstrapEnvironmentSettings,
+    warnAboutRemovedEnvironmentSettings,
     getPrimaryProcessingLabels,
     getUserWhitelist,
     getBotUsername,
@@ -472,6 +548,7 @@ export { OpenCodeAgent } from './agents/impl/OpenCodeAgent.js';
 export { buildOpenCodeDockerArgs, buildOpenCodePrompt, hasOpenCodeTokenUsage, isOpenCodeJsonlEvent, normalizeOpenCodeCliModelName, normalizeOpenCodeUsage, parseOpenCodeJsonl, parseOpenCodeStreamOutput, toOpenCodeExternalModelId, toProprOpenCodeExternalModelId, toProprOpenCodeModelId } from './agents/impl/openCodeUtils.js';
 export { shortHash, buildDynamicLlmLabel, buildAgentModelLlmLabel, MAX_GITHUB_LABEL_LENGTH } from '@propr/shared';
 export { normalizeOpenCodeTimestamp } from './agents/impl/openCodeTimestamp.js';
+export { OPENCODE_CODE_MODE_TOOL, openCodeCodeModeToolCalls, openCodeCodeModeToolDisplay, type OpenCodeCodeModeToolCall } from './agents/impl/openCodeCodeMode.js';
 export { toAntigravityCliModelId } from './agents/impl/antigravityModelIds.js';
 
 export {
@@ -511,9 +588,18 @@ export {
 } from './services/agentTankBundledRunner.js';
 export type { BuildOpenCodePromptOptions, OpenCodeDockerArgsParams, OpenCodeEvent, ParsedOpenCodeOutput } from './agents/impl/openCodeUtils.js';
 export { VibeAgent, parseVibeConversationLog, parseVibeOutput } from './agents/impl/VibeAgent.js';
+export { PiAgent, parsePiConversationLog, parsePiOutput, isSuccessfulPiResult } from './agents/impl/PiAgent.js';
+export { buildPiCliArgs, buildPiDockerArgs } from './agents/impl/utils/piDockerArgsBuilder.js';
+export { buildPiAuthCheckDockerArgs, parsePiAuthCheckOutput } from './agents/impl/utils/piAuthCheck.js';
+export { buildPiModelDiscoveryDockerArgs, buildPiDiscoveredModelInfo, getPiDiscoveryProviderEnvKeys, registerPiDiscoveredModels, runPiModelDiscovery, PI_NO_WRITE_BACK_ENV, type PiDiscoveryEnvKeys } from './agents/impl/utils/piModelDiscovery.js';
+export { buildPiExecutionResult } from './agents/impl/utils/piExecutionResult.js';
+export { readablePiToolName } from './agents/impl/utils/piOutputParser.js';
+export { toPiCliModel, toProprPiModelId, isPiModelId } from './agents/impl/piModelIds.js';
+export { checkStoredPiCredentials, getStoredPiProviders } from './agents/impl/utils/piAuthCheck.js';
 export type {
     Agent,
     AgentConfig,
+    AgentCredentialCheckResult,
     AgentTaskOptions,
     AgentExtensionRequest,
     AgentToolPolicy,
@@ -529,6 +615,9 @@ export { CONTAINER_CONFIG_PATHS } from './agents/types.js';
 export {
     claudeToolPolicyArgs,
     codexToolPolicyArgs,
+    mcpLaunchBuilder,
+    MCP_LAUNCH_BUILDERS,
+    type McpLaunchBuilder,
     promptOnlyToolPolicyNotice,
     withPromptOnlyToolPolicy,
     PROPR_MCP_SERVER_NAME,
@@ -536,6 +625,7 @@ export {
     type ToolPolicyLaunchArgs
 } from './agents/agentToolPolicy.js';
 export { AGENT_CONTAINER_DEFAULT_NETWORK, agentContainerNetwork, isValidDockerNetworkName } from './agents/agentContainerNetwork.js';
+export { getConfigWithClient, saveConfig } from './config/configStore.js';
 export { DEFAULT_CONFIG_PATHS, resolveConfigPath, getDefaultConfigPath, loadAgents, loadEffectiveAgentBaseImages, migrateAgentConfigs } from './config/configManager.js';
 
 // Agent version management
@@ -613,6 +703,7 @@ export {
     garbageCollectPushSubscriptions
 } from './services/notificationService.js';
 export type { NotificationRecipientInput, NotificationRecipient, CreateNotificationEventInput, DismissedNotificationReceipt, NotificationListOptions, NotificationServiceOptions, NotificationSourceActivityIdentity, NotificationUpdatePublisher } from './services/notificationService.js';
+export type { SystemFailureTransitionInput } from './services/notificationService.js';
 export { DEFAULT_NOTIFICATION_LIST_LIMIT, MAX_NOTIFICATION_LIST_LIMIT, NotificationQueryValidationError, parseNotificationListLimit, encodeNotificationCursor, decodeNotificationCursor } from './services/notificationPagination.js';
 export type { NotificationCursor } from './services/notificationPagination.js';
 
@@ -699,7 +790,10 @@ export {
 
 export { GeneratedPayloadStorage, generatedPayloadStorage, GENERATED_PAYLOADS } from './storage/generatedPayloads.js';
 export { generateManagedDependencies } from './storage/managedDependencies.js';
-export { WorktreeDiskPressureError, isWorktreeDiskPressureError } from './storage/lifecycle.js';
+export {
+    WorktreeDiskPressureError, isWorktreeDiskPressureError, worktreeDiskPressureDetails, worktreeDiskPressureLogFields,
+    worktreeDiskPressureMeasurementOf, formatWorktreeDiskPressure, type WorktreeDiskPressureMeasurement,
+} from './storage/lifecycle.js';
 
 export * from './extensions/extensionProfileStore.js';
 export { extensionResolutionEvent, type ExtensionResolutionEvent } from './extensions/extensionRunResolution.js';
@@ -727,5 +821,13 @@ export {
     AGENT_ADMISSION_PARENT_KEY_ENV, goalParentSigningKey, agentAdmissionChildIdentity, agentRunGrantParentScope, createGoalParentNonce, currentAgentAdmissionNesting, goalParentScope, parentExecutionMarker, parentScopeFromIssueBody, parentScopeFromCommentJob,
     runAsAgentAdmissionParent, runWithAgentAdmissionParent, type AgentAdmissionNesting,
 } from './agents/agentRunNesting.js';
+// Opt-in control-plane idle shutdown: detector, signal collectors, activity heartbeats and wake hints.
+export * from './idle/index.js';
 
 export { RepositoryRepairRequiredError } from './git/objectRecovery.js';
+
+export {
+    agentIntakePausedMessage, agentIntakeSkipMessage, publishAgentIntakeReadiness, readAgentIntakeBlocker,
+    skipAgentIntake, readAgentIntakeSkips, clearAgentIntakeIssueSkips,
+    type AgentIntakeBlocker, type AgentIntakeReadiness,
+} from './intake/agentIntakeReadiness.js';

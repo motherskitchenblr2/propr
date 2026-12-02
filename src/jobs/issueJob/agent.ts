@@ -28,7 +28,9 @@ export function toClaudeResult(response: AgentExecutionResult): ClaudeResult {
     conversationLog: response.conversationLog,
     error: response.error,
     terminationReason: response.terminationReason,
-    tokenUsage: response.tokenUsage
+    tokenUsage: response.tokenUsage,
+    computeUsage: response.computeUsage,
+    ...(response.providerCostUsd !== undefined && { providerCostUsd: response.providerCostUsd })
   };
 }
 
@@ -41,6 +43,7 @@ export function agentResultToClaudeResponse(result: AgentExecutionResult): Claud
   return {
     success: result.success,
     repositoryValidation: result.repositoryValidation,
+    ...(result.extensionNotice && { extensionNotice: result.extensionNotice }),
     ...(result.repositoryValidationResult && { repositoryValidationResult: result.repositoryValidationResult }),
     model: result.modelUsed,
     ...(result.reasoningLevel && { reasoningLevel: result.reasoningLevel }),
@@ -65,12 +68,14 @@ export function agentResultToClaudeResponse(result: AgentExecutionResult): Claud
     ...(result.commitSubject && { commitSubject: result.commitSubject }),
     conversationLog: result.conversationLog,
     tokenUsage: result.tokenUsage,
-    usageMetrics: result.usageMetrics
+    ...(result.providerCostUsd !== undefined && { providerCostUsd: result.providerCostUsd }),
+    usageMetrics: result.usageMetrics,
+    ...(result.computeUsage && { computeUsage: result.computeUsage })
   };
 }
 
 export async function executeAgentAndRecordMetrics(executionParams: ExecutionParams, context: JobContext): Promise<ClaudeCodeResponse> {
-  const { worktreeInfo, issueRef, githubToken, currentIssueData, issueComments, visualPreviewSettings } = executionParams;
+  const { worktreeInfo, fileChangesBase, issueRef, githubToken, currentIssueData, issueComments, visualPreviewSettings } = executionParams;
   const { taskId, agentAlias, modelName, stateManager, correlatedLogger, correlationId } = context;
 
   // Get the agent from registry
@@ -129,12 +134,12 @@ export async function executeAgentAndRecordMetrics(executionParams: ExecutionPar
 
   // Start periodic file changes updates during agent execution
   const FILE_CHANGES_INTERVAL_MS = 2000;
-  const fileChangesInterval = setInterval(async () => {
-    try {
-      await updateFileChangesFromWorktree(taskId, worktreeInfo.worktreePath);
-    } catch (err) {
-      correlatedLogger.debug({ error: (err as Error).message }, 'Periodic file changes update failed');
-    }
+  let fileChangesPoll: Promise<unknown> | undefined;
+  const fileChangesInterval = setInterval(() => {
+    if (fileChangesPoll) return;
+    fileChangesPoll = updateFileChangesFromWorktree(taskId, worktreeInfo.worktreePath, fileChangesBase, { includeUntracked: true })
+      .catch(err => correlatedLogger.debug({ error: (err as Error).message }, 'Periodic file changes update failed'))
+      .finally(() => { fileChangesPoll = undefined; });
   }, FILE_CHANGES_INTERVAL_MS);
 
   // Execute task via agent abstraction
@@ -196,7 +201,10 @@ export async function executeAgentAndRecordMetrics(executionParams: ExecutionPar
   await stateManager.updateTaskState(taskId, TaskStates.CLAUDE_EXECUTION, {
     reason: `${agent.config.type} agent execution completed`,
     claudeResult: { success: claudeResult.success, sessionId: claudeResult.sessionId, conversationId: claudeResult.conversationId, executionTime: claudeResult.executionTime },
-    historyMetadata: { sessionId: claudeResult.sessionId, conversationId: claudeResult.conversationId, model: claudeResult.model }
+    historyMetadata: {
+      sessionId: claudeResult.sessionId, conversationId: claudeResult.conversationId, model: claudeResult.model,
+      ...(claudeResult.computeUsage && { computeUsage: claudeResult.computeUsage }),
+    }
   });
 
   correlatedLogger.info({
@@ -208,7 +216,9 @@ export async function executeAgentAndRecordMetrics(executionParams: ExecutionPar
 
   // Capture file changes after execution
   try {
-    const fileChanges = await updateFileChangesFromWorktree(taskId, worktreeInfo.worktreePath);
+    // An in-flight poll can still be writing the live snapshot after the timer stops.
+    await fileChangesPoll;
+    const fileChanges = await updateFileChangesFromWorktree(taskId, worktreeInfo.worktreePath, fileChangesBase, { includeUntracked: true });
     correlatedLogger.debug({ taskId, fileCount: fileChanges.length }, 'Captured file changes after agent execution');
   } catch (fileChangesError) {
     correlatedLogger.warn({ error: (fileChangesError as Error).message }, 'Failed to capture file changes');
