@@ -312,17 +312,10 @@ jobs:
         # image's preinstalled packages.microsoft.com source: when that repository
         # answers 403 or loses its signature, apt-get update exits 100.
         timeout-minutes: 15
-        # The hosted runner also ships a packages.microsoft.com source this step
-        # never installs from; when that repository returns 403 its InRelease
-        # becomes unsigned and apt-get update exits 100. Drop it before updating.
         run: |
           mapfile -t microsoft_sources < <(grep -lrs 'packages.microsoft.com' /etc/apt/sources.list.d/ || true)
           if ((${#microsoft_sources[@]})); then sudo rm -f -- "${microsoft_sources[@]}"; fi
           apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
-          mapfile -t unused_sources < <(sudo grep -lr 'packages\.microsoft\.com' /etc/apt/sources.list.d || true)
-          if ((${#unused_sources[@]})); then
-            sudo rm -f -- "${unused_sources[@]}"
-          fi
           sudo apt-get "${apt_options[@]}" update
           sudo apt-get "${apt_options[@]}" install --yes cpio dbus-x11 desktop-file-utils fakeroot fonts-liberation gnome-keyring libglib2.0-bin libsecret-1-0 rpm tesseract-ocr unzip xdg-utils xvfb zip
 
