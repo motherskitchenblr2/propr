@@ -247,6 +247,12 @@ function parsePositiveInt(value: string, allowZero = false): number | undefined 
     return allowZero ? (n >= 0 ? n : undefined) : (n > 0 ? n : undefined);
 }
 
+function applyUltrafixModel(meta: UltrafixCommandMeta, key: 'model' | 'fixmodel', value: string): string | undefined {
+    if (!ULTRAFIX_MODEL_TOKEN.test(value)) return meta.error = 'Expected a model identifier';
+    meta[key === 'model' ? 'reviewModel' : 'fixModel'] = normalizeModelLabel(value);
+    return undefined;
+}
+
 /** Apply a single key=value pair to the ultrafix meta object. Returns an error string if invalid, or undefined on success. */
 function applyUltrafixKeyValue(meta: UltrafixCommandMeta, key: string, value: string): string | undefined {
     switch (key) {
@@ -274,9 +280,7 @@ function applyUltrafixKeyValue(meta: UltrafixCommandMeta, key: string, value: st
             return undefined;
         case 'fixmodel':
         case 'model':
-            if (!ULTRAFIX_MODEL_TOKEN.test(value)) return meta.error = 'Expected a model identifier';
-            meta[key === 'model' ? 'reviewModel' : 'fixModel'] = normalizeModelLabel(value);
-            return undefined;
+            return applyUltrafixModel(meta, key, value);
         case 'reviewers':
         case 'panel': {
             const size = parseUltrafixReviewPanelSize(value);
