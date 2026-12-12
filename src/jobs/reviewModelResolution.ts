@@ -10,6 +10,7 @@ import {
     withRetry,
     type getAuthenticatedOctokit,
 } from '@propr/core';
+import type { UltrafixPins } from '@propr/shared';
 import type { Logger } from 'pino';
 import { resolveDefaultAgentAndModel } from './prCommentAgentUtils.js';
 import type { ReviewAssignment } from './prReviewRunner.js';
@@ -44,6 +45,7 @@ export interface UltrafixReviewPanelContext {
 }
 
 export interface ResolveReviewAssignmentsOptions {
+    pins?: UltrafixPins;
     ultrafixPanel?: UltrafixReviewPanelContext;
     /** Enables panel selection for plain `/review` when `pr_review_use_panel` is true. */
     reviewPanel?: UltrafixReviewPanelContext;
@@ -60,7 +62,7 @@ export function buildReviewPanelOptions(params: {
     repoName: string;
     pullRequestNumber: number;
     headSha: string | null | undefined;
-    ultrafixMeta?: { reviewPanelSize?: number };
+    ultrafixMeta?: { reviewPanelSize?: number; pins?: UltrafixPins };
     correlationId?: string;
 }): ResolveReviewAssignmentsOptions {
     const { octokit, repoOwner, repoName, pullRequestNumber, headSha, ultrafixMeta, correlationId } = params;
@@ -76,7 +78,7 @@ export function buildReviewPanelOptions(params: {
         },
     };
     return ultrafixMeta
-        ? { ultrafixPanel: { ...panel, panelSizeOverride: ultrafixMeta.reviewPanelSize } }
+        ? { ...(ultrafixMeta.pins && { pins: ultrafixMeta.pins }), ultrafixPanel: { ...panel, panelSizeOverride: ultrafixMeta.reviewPanelSize } }
         : { reviewPanel: panel };
 }
 
@@ -303,10 +305,19 @@ async function resolveEffectivePanelContext(
     }
 }
 
-export async function resolveReviewAssignments(
+export function resolveReviewAssignments(
     requestedModels: string[] | undefined,
     llm: string | null | undefined,
-    correlatedLogger: Logger,
+    log: Logger,
+    options?: ResolveReviewAssignmentsOptions,
+): Promise<ReviewAssignment[]> {
+    const pin = options?.pins?.reviewer;
+    return pin ? Promise.resolve([{ agentAlias: pin.agentAlias, model: pin.model, label: pin.model, pin }])
+        : resolveUnpinnedReviewAssignments(requestedModels, llm, log, options);
+}
+
+async function resolveUnpinnedReviewAssignments(
+    requestedModels: string[] | undefined, llm: string | null | undefined, correlatedLogger: Logger,
     options?: ResolveReviewAssignmentsOptions,
 ): Promise<ReviewAssignment[]> {
     const registry = AgentRegistry.getInstance();

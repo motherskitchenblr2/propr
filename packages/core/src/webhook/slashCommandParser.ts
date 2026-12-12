@@ -1,3 +1,4 @@
+import { ULTRAFIX_MODEL_TOKEN, type UltrafixPins, type UltrafixRoles } from '@propr/shared';
 /**
  * Slash command parser for PR comment intake.
  *
@@ -87,7 +88,8 @@ export interface UseCommandMeta {
     warning?: string;
 }
 
-export interface UltrafixCommandMeta {
+export interface UltrafixCommandMeta extends UltrafixRoles {
+    pins?: UltrafixPins;
     /** Original command identity, retained by internal continuations for admission proof validation. */
     sourceCommentId?: number;
     sourceCommentType?: 'issue' | 'review';
@@ -235,7 +237,7 @@ export function buildCommandMeta(parsed: ParsedSlashCommand): CommandMeta {
     }
 }
 
-const ULTRAFIX_KNOWN_KEYS = new Set(['goal', 'max', 'pause', 'model', 'reviewers', 'panel', 'validate']);
+const ULTRAFIX_KNOWN_KEYS = new Set(['goal', 'max', 'pause', 'model', 'fixmodel', 'independent', 'reviewers', 'panel', 'validate']);
 
 /** Parse a string as a positive integer, or return undefined. Rejects scientific notation and decimals. */
 function parsePositiveInt(value: string, allowZero = false): number | undefined {
@@ -266,8 +268,14 @@ function applyUltrafixKeyValue(meta: UltrafixCommandMeta, key: string, value: st
             meta.pauseSeconds = n;
             return undefined;
         }
+        case 'independent':
+            if (value !== 'false' && value !== 'true') return meta.error = 'independent must be true or false';
+            meta.independent = value === 'true';
+            return undefined;
+        case 'fixmodel':
         case 'model':
-            meta.reviewModel = normalizeModelLabel(value);
+            if (!ULTRAFIX_MODEL_TOKEN.test(value)) return meta.error = 'Expected a model identifier';
+            meta[key === 'model' ? 'reviewModel' : 'fixModel'] = normalizeModelLabel(value);
             return undefined;
         case 'reviewers':
         case 'panel': {
@@ -312,6 +320,7 @@ function parseUltrafixArgs(parsed: ParsedSlashCommand): UltrafixCommandMeta {
 
     for (let i = 0; i < parsed.args.length; i++) {
         const arg = parsed.args[i];
+        if (arg === 'strict') { meta.independent = true; continue; }
         const eqIdx = arg.indexOf('=');
         if (eqIdx !== -1) {
             const key = arg.substring(0, eqIdx).toLowerCase();
